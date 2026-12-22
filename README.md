@@ -51,6 +51,8 @@ The other sample, `temperature`, measures only T and still scores T, u and w. Th
 
 Preparing the RBC case needs three external HDF5 files and a Python interpreter with [Dedalus](https://dedalus-project.readthedocs.io/en/latest/pages/installation.html) and mpi4py. The archives are not distributed in this repository. The solver runs in a separate process, so its Python version can differ from that of the benchmark. The tested solver used Dedalus 3.0.5 on Python 3.10.
 
+The RBC worker sets FFTW transform planning to `estimate` inside the solver process. This avoids choosing different FFT plans from timing measurements on each restart. Historical runs made with `measure` can differ slightly in floating-point arithmetic. Reuse the same solver, dependencies and hardware when checking exact continuation.
+
 ```bash
 export DEDALUS_PYTHON=/path/to/dedalus-env/bin/python
 export RBC_TRUTH=/path/to/truth.h5
@@ -115,6 +117,31 @@ python report.py runs/submission --rescore --inputs inputs/rbc01 \
 
 Treat prepared files as immutable. To change the observation set, time grid, model settings or data, prepare a new directory. With `inputs=`, the RBC runtime still accepts `case.workers`, `case.timeout` and `case.solver_python`. For a quick experiment without `inputs=`, the runner prepares the input files inside its run directory and saves the reference next to it. Use explicit preparation when sharing inputs.
 
+### Resume an interrupted cycle
+
+Enable checkpoints at launch. To continue after the process has stopped, give only the existing run directory. The saved configuration fixes the input ID, method parameters, seeds and schedule.
+
+```bash
+python run.py inputs=inputs/rbc01 method=enkf checkpoint=true output=runs/long
+# After an interruption
+python run.py resume=runs/long
+```
+
+Each method keeps one local `checkpoint.pkl` plus an append-only timing log. Each committed update has a saved analysis and matching restart state. Resume skips completed methods and committed updates, and starts the next forecast from the saved analysis. If interruption occurs during a free forecast or scoring, that phase can run again. For an indexed release, resume the interrupted sample directory. Keep the original inputs and model files in place. Use a single writer and load only your own trusted checkpoints. Checkpoints use Python pickle and are private run artifacts.
+
+Checkpointing is off by default. An older run without restart state can still be inspected with `--through`. A T1 replay initializes a fresh algorithm and does not restore its history.
+
+### Compare the same frames
+
+RMSE is the default. Use `--metric crps` to summarize ensemble scores. Each score needs a matching NoDA control on exactly the same frame IDs for a percentage improvement. Missing scores are skipped, duplicate scores for one frame are rejected, and unmatched comparisons retain their absolute scores.
+
+```bash
+python report.py runs/base runs/local --metric crps
+python report.py runs/base runs/local --through 60 --output through60.csv
+```
+
+Use `--through` for an interrupted cycle or an early comparison. It recomputes T2 scores from the first update through the specified **frame ID**, inclusive. For frames `[0, 30, 60, 90]`, this example scores 30 and 60. Every requested background and analysis must exist for every selected method. The evaluator needs the reference. The command leaves run tables and completion status unchanged. Keep the output file separate and label the window when sharing the result. Without this option, incomplete methods are excluded.
+
 ### Evaluate a dataset release
 
 An indexed release groups prepared inputs. A single prepared directory still works with `inputs=`. Keep paths in the index relative to the release root.
@@ -138,7 +165,58 @@ python run.py suite=data/demo split=example sample=full method=ai_samples output
 python report.py runs/control/full runs/model/full
 ```
 
-`split` defaults to `test`. Omit `sample` to run every row in that split. Each sample gets a fresh method instance, the configured seed and its own output directory. The suite records failures in `status.csv`, continues with the remaining samples and exits nonzero if any failed. Compare the same sample across runs. Summaries keep trajectories separate. Withheld references work with `score=false` and the same per-sample `--rescore` workflow as above.
+`split` defaults to `test`. Omit `sample` to run every row in that split. Each sample gets a fresh method instance, the configured seed and its own output directory. The suite records failures in `status.csv`, continues with the remaining samples and exits nonzero if any failed. Use `report.py` for one sample and [suite_report.py](suite_report.py) for paired comparisons across samples. Withheld references work with `score=false` and the same per-sample `--rescore` workflow as above.
+
+### Define a release
+
+Keep one physical configuration per release. Use `scenario` for observation variants. The minimal manifest still accepts `name` and `version`. The following example illustrates additional fields for an RBC release. The calibration values illustrate the format only.
+
+```yaml
+name: station-study
+version: "1"
+system: P1-RBC
+metrics_version: "1"
+grids: {truth: [256, 256], forecast: [64, 64], evaluation: [64, 64]}
+scenarios:
+  full: "16 fixed stations measuring T, u and w"
+  temperature: "The same stations measuring T"
+split_policy: "Split by parent simulation before generating windows"
+calibration:  # optional, omit if no independent estimates exist
+  split: train
+  source: "training trajectories, spatial and temporal std of T"
+  scales: {T: 0.25}
+  tau: 1.5
+```
+
+Document the grid geometry, units, forcing, boundary conditions, time integration, observation support and errors, and truth-to-evaluation projection. Give the calibration procedure and time units if used. The runner checks declared scenario IDs and accepts positive finite scales and correlation time from a named `train` or `independent` source. The release author is responsible for their provenance. No statistics are fitted on evaluation data.
+
+- An optional `parent_id` column in `samples.csv` groups trajectories from one simulation. It defaults to `trajectory_id`. A parent, trajectory or frozen input must stay within one split. Use a new `input_id` for changed readings, priors or schedules. A replay and a cycle can share one frozen input.
+- Each prepared `experiment.yaml` describes the native state, observation channels, targets and clock. New packages record whether the first background was advanced or supplied, its frame and the diagonal error convention. A case may add public provenance through `input_metadata`.
+- For a paired sensor experiment, reuse the exact first background, retained readings, clock and reference. The analytic demo uses separate random draws and serves as a software check.
+
+### Compare complete suites
+
+Run each method independently on the same sample plan. From the quick-start demo, run
+
+```bash
+python run.py suite=data/demo split=example method=no_da_point output=runs/demo-control
+python run.py suite=data/demo split=example method=ai_samples output=runs/demo-model
+python suite_report.py runs/demo-control runs/demo-model --output runs/comparison
+python suite_report.py runs/demo --metric crps --output runs/probabilistic
+```
+
+Each suite snapshots `dataset.yaml` and writes `plan.csv` before execution. Use a new report directory. Older suites without a plan can still use `report.py` per sample. Both commands accept `--metric rmse` (default), `nrmse`, `relative_error`, `crps` or `spread`.
+
+| Report file | What to check |
+| --- | --- |
+| `jobs.csv` | One row per planned method and sample, with run, seed, failure context, update and forecast seconds and total members advanced across solver calls. Shared preparation and scoring are excluded. |
+| `coverage.csv` | Planned and fully scored parents per method, scenario and schedule. A parent needs every planned window and repeat. Unscored, incomplete and failed jobs remain visible. |
+| `trajectories.csv` | Each paired parent, its score, matched control and signed difference (method minus control) |
+| `summary.csv` | Equal-parent means, paired count, wins and relative improvements for each task, stage, variable, region, policy and lead. `difference_se` is the standard error of paired differences when at least two parents contribute. |
+
+The report matches frame IDs, times and origins within a sample. It averages frames first, then repeated runs and windows within a parent. Use distinct method names for different configurations. Methods with scores under the same conditions share a common set of complete parents. Inspect coverage even when a method has no usable scores. The report writes the two accounting tables and exits nonzero if no scores can be compared.
+
+`improvement_pct` is 100 × (1 − mean error / mean matched NoDA error). `update_pct` uses each method's own background RMSE instead and measures the analysis step only. The summary uses ratios of means. Lower spread alone does not imply a better ensemble, so spread has no skill score. A zero denominator or missing control leaves the ratio blank. T3 leads are separate. There is no cross-system total.
 
 ### Fixed-background replay (T1)
 
@@ -202,7 +280,7 @@ The RBC adapter projects the velocity increments onto divergence-free Fourier mo
 
 Each method saves its own results before the next method starts. A failure stops that sample with a nonzero command exit status. The report excludes failed and incomplete methods and lists them on stderr. Use `--rescore` for results that were produced with `score=false`.
 
-RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. CRPS scores the empirical distribution. Stages with a single member leave spread and CRPS empty, including forecasts of a sample mean. Empty groups have a count of zero and blank scores.
+RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. RBC scores the empirical distribution with DAPPER CRPS. The `crps_estimator` column distinguishes `empirical` from the finite-ensemble corrected `fair` estimator. Relative CRPS gains require the same estimator and number of scored members. Stages with a single member leave spread and CRPS empty, including forecasts of a sample mean. Empty groups have a count of zero and blank scores.
 
 | Region | Support for each channel |
 | --- | --- |
@@ -211,6 +289,28 @@ RMSE measures ensemble-mean error against the projected reference. Spread is the
 | `direct`, `not_direct` | Cells with a reading of the specific channel and their complement |
 
 For 16 temperature-only stations on a 64² grid, T has 16 direct cells and 4,080 remaining cells. Each velocity has zero direct cells and 4,096 remaining cells. These overlapping regions are scored separately. Free-forecast regions describe the target-time observation layout for evaluation only. Free forecasts use zero new readings.
+
+### Reuse the field metrics
+
+The case converts each member to physical fields on the evaluation grid and defines region masks. [field_scores](metrics.py) handles any spatial rank. Supply cell areas or volumes on nonuniform grids. Weights must be finite, nonnegative and broadcastable to a single reference field. Zero weight excludes a cell, including from the valid count. Uniform weights are the default.
+
+```python
+from metrics import field_scores
+
+# Inside case.score, for one target variable with members shaped [N, *space]
+regions = {"all": True, "direct": measured, "not_direct": ~measured}
+yield from field_scores("height", members, reference, regions, weights=cell_area)
+```
+
+| Per-frame field | Meaning |
+| --- | --- |
+| `rmse` | Square root of weighted mean squared error of the ensemble mean |
+| `relative_error` | RMSE divided by the weighted RMS of the reference on the same cells. Blank at or below `norm_floor` (default zero). Select the background stage for relative background error. |
+| `nrmse` | RMSE divided by the release's fixed channel scale. Blank without calibration. |
+| `update_pct` | Percent decrease in analysis RMSE from that frame's background. Blank outside analysis. |
+| `n_sites`, `n_obs` | Unique positions and number of scalar readings made available at this step. Both are zero on the free branch. |
+| `dt`, `since_last_obs` | Scheduled interval and elapsed time since the previous nonempty batch in this run. T3 uses the last observation at or before its origin. |
+| `dt_over_tau`, `lead_over_tau` | Interval and lead in correlation-time units when `calibration.tau` is supplied |
 
 ## Add a method
 
@@ -273,9 +373,45 @@ mine:
 
 Run `python run.py suite=data/demo split=example 'method=[no_da_point,mine]'`. Keep checkpoint paths, devices, precision and sampling parameters in the method configuration. Tensor conversion, feature construction and model training belong in the adapter or external training code. For RBC, `spec.local_grid.to_native_increment` converts increments in T, u and w to corrections in ψ and θ.
 
+### Stateful plugins
+
+Each method gets a fresh case. A free forecast gets its own solver, initialized from the first shared forecast lead. Keep history inside the plugin instance. Cases and methods that carry history beyond the native state implement the two optional [restart hooks](contracts.py). Save only the evolving state, such as solver clocks, recurrent memory and private random generators. Load model weights in the constructor or `initialize`.
+
+```python
+def state_dict(self):
+    return {"rng": self.rng.bit_generator.state}
+
+def load_state_dict(self, state):
+    self.rng.bit_generator.state = state["rng"]
+```
+
+The runner also records the Python and NumPy global RNG states. Plugins manage their own library and device generators. Exact continuation requires a deterministic execution environment and all relevant state. Use independent random generators for stochastic solvers so analysis draws cannot change free forecasts.
+
 ## Add a physical system
 
 Create a package in `cases/<name>/`, implement the case interface in [contracts.py](contracts.py), then point `conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `python run.py case=<name>`.
+
+| Hook | Contract |
+| --- | --- |
+| `forecast(states, times)` | Advance from the first clock entry to the last, including any intermediate integration targets. Return finite native states with the same shape and member order. |
+| `validate(states)` | Enforce the physical constraints that the common shape and finiteness checks cannot express. |
+| `observe(states, obs)` | Return noiseless values in the exact channel and position order of the current batch. |
+| `score(states, reference, obs)` | Yield one row per channel and region. Identify the region, count, and ensemble-mean RMSE. Include spread or CRPS when applicable. Declare `crps_estimator` on the case if reporting CRPS. |
+| `load(frames, seed)` | Only for a source case that generates inputs. Return the initial ensemble, clock, observation batches and matching reference fields. |
+
+When the source already supplies the first background, call [save_sequence](inputs.py) directly. Create the input directory and place any public solver files there first. No case YAML is required for these prepared inputs.
+
+```python
+from inputs import save_sequence
+
+save_sequence(
+    folder, {"_target_": "my_system.Model"}, first_background, batches, references,
+    dt=3.0, dataset="example-v1", obs_seed=42,
+    files={"solver": "solver.nc"},  # omit for a self-contained solver
+)
+```
+
+The first update uses the supplied background without an extra integration. The writer builds a clock from observation times, using `dt` only for the first interval. Later intervals may vary. Packaged file paths are relative to the inputs and resolved again after relocation. The reference archive remains outside the public folder. Cases should start at the first update with all necessary physical state available in the background, clock and public parameters.
 
 For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
 

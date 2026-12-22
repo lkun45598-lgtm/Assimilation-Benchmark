@@ -19,6 +19,7 @@ from examples.make_demo import make_demo
 from inputs import read_inputs
 from report import collect, summary, write_rows
 from run import run_suite
+from suite_report import read_csv, report
 
 
 class TestRelease(unittest.TestCase):
@@ -31,14 +32,14 @@ class TestRelease(unittest.TestCase):
         with (self.data / "samples.csv").open() as f:
             self.index = list(csv.DictReader(f))
 
-    def suite(self, name):
+    def suite(self, name, method="ai_samples"):
         folder = self.root / name
         folder.mkdir()
         with initialize_config_dir(
             config_dir=str(Path(__file__).resolve().parent / "conf"), version_base="1.3"
         ):
             cfg = compose(
-                config_name="config", overrides=["method=[ai_samples]", "split=example"]
+                config_name="config", overrides=[f"method=[{method}]", "split=example"]
             )
         cfg.suite = str(self.data)
         run_suite(cfg, folder, [])
@@ -83,6 +84,12 @@ class TestRelease(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "status.csv"):
             self.suite("broken")
         self.assertTrue((self.root / "broken/full/metrics.csv").exists())
+        report([a, self.root / "broken"], self.root / "failures", "rmse")
+        counts = read_csv(self.root / "failures/coverage.csv")
+        self.assertEqual(sum(int(r["completed"]) for r in counts), 1)
+        self.assertIn(
+            "failed", {r["status"] for r in read_csv(self.root / "failures/jobs.csv")}
+        )
 
     def test_split_ownership(self):
         self.index[0]["split"] = "train"
@@ -115,3 +122,47 @@ class TestRelease(unittest.TestCase):
         np.testing.assert_allclose(
             expected, net.update(x, batch, lambda a: RBC.observe(a, batch))
         )
+
+    def test_calibration_and_paired_suite(self):
+        path = self.data / "dataset.yaml"
+        release = OmegaConf.load(path)
+        release.calibration = dict(split="test", source="demo", scales={"T": 2}, tau=4)
+        OmegaConf.save(release, path)
+        with self.assertRaisesRegex(ValueError, "Calibration"):
+            select(self.data, "example")
+        release.calibration.split = "independent"
+        OmegaConf.save(release, path)
+        a, b = self.suite("a", "no_da_point"), self.suite("b")
+        scores = read_csv(b / "temperature/ai_samples/metrics.csv")
+        row = next(
+            r
+            for r in scores
+            if r["stage"] == "analysis" and r["channel"] == "T" and r["region"] == "all"
+        )
+        self.assertEqual(float(row["nrmse"]), float(row["rmse"]) / 2)
+        self.assertEqual(float(row["dt_over_tau"]), 0.25)
+        self.assertEqual(row["n_sites"], "16")
+        self.assertTrue(row["update_pct"])
+        dest = self.root / "report"
+        report([a, b], dest, "rmse")
+        self.assertEqual(len(read_csv(dest / "coverage.csv")), 4)
+        rows = read_csv(dest / "summary.csv")
+        self.assertEqual({r["baseline_method"] for r in rows}, {"no_da_point"})
+        self.assertEqual({r["scenario"] for r in rows}, {"full", "temperature"})
+        (a / "temperature/no_da_point/timing.json").unlink()
+        report([a, b], self.root / "partial", "rmse")
+        self.assertIn(
+            "incomplete", {r["status"] for r in read_csv(self.root / "partial/jobs.csv")}
+        )
+        release.version = "other"
+        OmegaConf.save(release, a / "dataset.yaml")
+        with self.assertRaisesRegex(ValueError, "release"):
+            report([a, b], self.root / "mixed", "rmse")
+
+    def test_shared_parent_cannot_cross_splits(self):
+        for r in self.index:
+            r.update(parent_id="same", trajectory_id=r["sample_id"])
+        self.index[1]["split"] = "test"
+        write_rows(self.data / "samples.csv", self.index)
+        with self.assertRaisesRegex(ValueError, "parent_id"):
+            select(self.data, "example")

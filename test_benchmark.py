@@ -11,9 +11,10 @@ import numpy as np
 from omegaconf import OmegaConf
 
 from contracts import Observation, Spec
+from inputs import save_sequence
 from methods import DapperUpdate
 from report import collect, summary
-from run import run
+from run import resume, run
 
 
 def batch(t, value):
@@ -46,6 +47,30 @@ class Scalar:
 
     def score(self, states, reference, obs):
         yield {"rmse": abs(states.mean() - reference)}
+
+
+class ClockSolver(Scalar):
+    def __init__(self, second):
+        super().__init__(second)
+        self.clock = 0
+
+    def forecast(self, states, times):
+        self.clock += 1
+        return states + self.clock
+
+    def state_dict(self):
+        return {"clock": self.clock}
+
+    def load_state_dict(self, state):
+        self.clock = state["clock"]
+
+
+class PackagedSolver(Scalar):
+    def __init__(self, parameter):
+        self.parameter = parameter
+
+    def forecast(self, states, times):
+        return states + float(Path(self.parameter).read_text()) * (times[-1] - times[0])
 
 
 class PointExample:
@@ -127,6 +152,78 @@ class TestBenchmark(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Reference"):
             collect([single], rescore=True, reference=self.root / "other.reference.npz")
 
+    def test_isolated_solver_across_methods_and_free_branch(self):
+        case = {"_target_": "test_benchmark.ClockSolver", "second": 2}
+        methods = {name: {"_target_": "methods.NoDA"} for name in ("a", "b")}
+        for key, order in [("ab", methods), ("ba", dict(reversed(methods.items())))]:
+            folder = self.trial(key, case=case, method=order)
+            for name in methods:
+                root = folder / name
+                first = np.load(root / "analysis_1.npy")
+                for file in ("analysis_3.npy", "free_3.npy"):
+                    np.testing.assert_array_equal(np.load(root / file), first + 3)
+
+    def test_import_sequence_and_move_solver_files(self):
+        source = self.root / "prepared"
+        source.mkdir()
+        (source / "factor").write_text("2")
+        save_sequence(
+            source,
+            {"_target_": "test_benchmark.PackagedSolver"},
+            np.ones((2, 1)),
+            [batch(0, 1), batch(3, 2), batch(8, 3)],
+            [1.0, 2.0, 3.0],
+            dt=2,
+            dataset="external",
+            obs_seed=42,
+            files={"parameter": "factor"},
+        )
+        target = self.root / "moved"
+        target.mkdir()
+        moved = source.rename(target / source.name)
+        ref = self.root / "prepared.reference.npz"
+        ref.rename(target / ref.name)
+        np.testing.assert_array_equal(np.load(moved / "clock.npy"), [-2, 0, 3, 8])
+        out = self.trial(
+            "case", inputs=str(moved), method={"no_da": {"_target_": "methods.NoDA"}}
+        )
+        np.testing.assert_array_equal(
+            np.load(out / "no_da/analysis_3.npy"), np.full((2, 1), 17.0)
+        )
+
+    def test_resume_restores_solver_rng_and_completed_methods(self):
+        case = {"_target_": "test_benchmark.ClockSolver", "second": 2}
+        inputs = str(self.trial("shared", case=case, action="prepare"))
+        full = self.trial("full", inputs=inputs)
+        original = DapperUpdate.update
+
+        def interrupt(method, background, obs, observe):
+            result = original(method, background, obs, observe)
+            if obs.time == 3:
+                raise KeyboardInterrupt
+            return result
+
+        folder = self.root / "stopped"
+        with (
+            patch.object(DapperUpdate, "update", interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.trial("stopped", inputs=inputs, checkpoint=True)
+        paths = [folder / "enkf/analysis_2.npy", folder / "no_da/analysis_3.npy"]
+        stamps = [p.stat().st_mtime_ns for p in paths]
+        resume(folder)
+        self.assertEqual(stamps, [p.stat().st_mtime_ns for p in paths])
+        for p in full.glob("*/*.npy"):
+            np.testing.assert_array_equal(np.load(p), np.load(folder / p.relative_to(full)))
+        self.assertEqual(
+            (full / "metrics.csv").read_bytes(), (folder / "metrics.csv").read_bytes()
+        )
+        costs = json.loads((folder / "enkf/timing.json").read_text())
+        self.assertEqual([c["seed"] for c in costs if "seed" in c], [19, 20, 21])
+        self.assertFalse((folder / "enkf/failure.json").exists())
+        with self.assertRaisesRegex(ValueError, "checkpoint=true"):
+            resume(full)
+
     def test_summary_keeps_free_leads_and_runs_separate(self):
         run = self.trial("results")
         rows = collect([run])
@@ -139,6 +236,41 @@ class TestBenchmark(unittest.TestCase):
         self.assertTrue(
             all(s[-1] is None for s in summary([r for r in rows if r["method"] == "enkf"]))
         )
+
+    def test_interrupted_cycle_prefix_is_read_only(self):
+        folder = self.trial("interrupted")
+        table = (folder / "metrics.csv").read_bytes()
+        dest = folder / "enkf"
+        (dest / "timing.json").unlink()
+        (dest / "analysis_3.npy").unlink()
+        (dest / "metrics.csv").unlink()
+        self.assertEqual({r["method"] for r in collect([folder])}, {"no_da"})
+        rows = collect([folder], through=2)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual({r["task"] for r in rows}, {"T2"})
+        self.assertEqual({r["frame"] for r in rows}, {1, 2})
+        self.assertEqual((folder / "metrics.csv").read_bytes(), table)
+        self.assertFalse((dest / "metrics.csv").exists())
+        with self.assertRaisesRegex(FileNotFoundError, "analysis_3"):
+            collect([folder], through=3)
+        with self.assertRaisesRegex(ValueError, "scheduled"):
+            collect([folder], through=0)
+
+    def test_metric_requires_matching_frames_for_gain(self):
+        rows = [
+            dict(run="r", method="control", control=True, frame=1, rmse=1, crps=2),
+            dict(run="r", method="control", control=True, frame=2, rmse=9, crps=None),
+            dict(run="r", method="ai", frame=1, rmse=1, crps=1),
+        ]
+        self.assertIsNone(summary(rows)[-1][-1])
+        self.assertEqual(summary(rows, "crps")[-1][-1], 50)
+        rows[-1]["crps_estimator"] = "fair"
+        self.assertIsNone(summary(rows, "crps")[-1][-1])
+        rows[-1].pop("crps_estimator")
+        rows[-1]["frame"] = 2
+        self.assertIsNone(summary(rows, "crps")[-1][-1])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            summary(rows + rows)
 
     def test_single_update_without_forecast(self):
         source = self.trial("source")

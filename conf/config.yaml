@@ -4,6 +4,8 @@ defaults:
   - _self_
 
 action: run
+checkpoint: false
+resume: null
 dataset: null
 inputs: null
 suite: null

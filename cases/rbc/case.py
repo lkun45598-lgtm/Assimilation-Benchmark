@@ -9,6 +9,7 @@ import h5py
 import numpy as np
 
 from contracts import LocalGrid, Observation, Spec
+from metrics import field_scores
 
 
 def physical(states):
@@ -44,6 +45,12 @@ def native_increment(delta):
 class RBC:
     source_keys = ("truth", "projected", "native")
     runtime_keys = ("solver_python", "workers", "timeout")
+    crps_estimator = "empirical"
+    input_metadata = dict(
+        background_source="native snapshots at background_times",
+        observation_operator="point samples on coincident truth and forecast nodes",
+        reference_space="projected 64x64 T, u, w",
+    )
     spec = Spec(
         ("psi", "theta"),
         ("x", "z"),
@@ -195,13 +202,7 @@ class RBC:
 
     @staticmethod
     def score(states, reference, obs):
-        from dapper.stats import crps_ens
-
         fields = physical(states)
-        error = fields.mean(0) - reference
-        if len(fields) > 1:
-            spread = fields.std(0, ddof=1)
-            crps = crps_ens(reference, fields)
         x, z = np.rint(obs.positions.T * 64).astype(int)
         sites = np.zeros(RBC.spec.shape[1:], bool)
         sites[x, z] = True
@@ -209,23 +210,11 @@ class RBC:
             selected = np.asarray(obs.channels, dtype=str) == name
             direct = np.zeros_like(sites)
             direct[x[selected], z[selected]] = True
-            for region, mask in (
-                ("all", np.ones_like(sites)),
-                ("stations", sites),
-                ("off_station", ~sites),
-                ("direct", direct),
-                ("not_direct", ~direct),
-            ):
-                count = int(mask.sum())
-
-                def rms(v):
-                    return float(np.sqrt(np.mean(v[k, mask] ** 2))) if count else None
-
-                yield dict(
-                    region=region,
-                    count=count,
-                    channel=name,
-                    rmse=rms(error),
-                    spread=rms(spread) if len(fields) > 1 else None,
-                    crps=float(crps[k, mask].mean()) if count and len(fields) > 1 else None,
-                )
+            regions = dict(
+                all=True,
+                stations=sites,
+                off_station=~sites,
+                direct=direct,
+                not_direct=~direct,
+            )
+            yield from field_scores(name, fields[:, k], reference[k], regions)

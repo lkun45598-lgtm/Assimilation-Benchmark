@@ -16,6 +16,11 @@ def make_demo(root):
     release = dict(
         name="station-demo",
         version="1",
+        system="analytic-rbc",
+        metrics_version="1",
+        scenarios={"full": "Fixed T, u, w stations", "temperature": "Fixed T stations"},
+        grids=dict(truth=[64, 64], forecast=[64, 64], evaluation=[64, 64]),
+        split_policy="One analytic example, no training split",
         license="MIT",
         source="Analytic periodic fields from examples.make_demo, no PDE integration",
     )
@@ -29,6 +34,11 @@ def make_demo(root):
     ]:
         settings.channels = channels
         case = instantiate(settings)
+        case.input_metadata = dict(
+            background_source="analytic perturbations",
+            observation_operator="point samples",
+            reference_space="analytic T, u, w",
+        )
         rng = np.random.default_rng(seed)
         x, z = np.meshgrid(*case.spec.coordinates, indexing="ij")
         mode = np.sin(2 * np.pi * x) * np.cos(2 * np.pi * z)

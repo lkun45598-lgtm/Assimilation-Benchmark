@@ -1,8 +1,10 @@
 """Prepare shared inputs, run one or more updates, and save independent results."""
 
+import csv
 import json
 import sys
 import time
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -11,11 +13,13 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
+import checkpoint
 from dataset import select
 from inputs import (
     advance,
     check,
     prepare,
+    prepared_case,
     read_inputs,
     read_reference,
     reference_path,
@@ -43,6 +47,12 @@ def replay_background(cfg, first):
     if "run_id" in previous:
         cfg.background_source = [previous.run_id, source.name, cfg.frame]
     return np.load(source / f"background_{cfg.frame}.npy")
+
+
+def save_config(cfg, output):
+    tmp = output / "config.tmp"
+    OmegaConf.save(cfg, tmp, resolve=True)
+    tmp.replace(output / "config.yaml")
 
 
 def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
@@ -74,13 +84,22 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
         control=type(method) is NoDA,
         provenance=getattr(method, "provenance", {}),
     )
+    # Preserve the method's comparison policy if the cycle stops between updates.
+    save_config(cfg, folder.parent)
     forecast = first.mean(0, keepdims=True) if point else first
     frames = cfg.frames
     origin = cfg.forecast_origin
+    done, branch = 0, None
+    if cfg.checkpoint and (folder / "checkpoint.pkl").exists():
+        done, branch, analysis = checkpoint.restart(folder, method, case, costs, frames)
     for i, obs in enumerate(batches, 1):
         frame = frames[i]
-        if cfg.task == "replay" and frame != cfg.frame:
+        if i <= done or (cfg.task == "replay" and frame != cfg.frame):
             continue
+        if i > 1 and cfg.task == "cycle":
+            progress.update(stage="forecast", frame=frame)
+            start = analysis.mean(0, keepdims=True) if propagation == "mean" else analysis
+            forecast = advance(case, start, times, frames[i - 1], frame, name, costs)
         progress.update(stage="background", frame=frame)
         obs = timed_batch(obs, times, frames, i)
         background = (
@@ -89,8 +108,8 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
         np.save(folder / f"background_{frame}.npy", background)
         if origin is not None and i == origin + 1:
             # The next background before its update is also the first free lead.
-            free = forecast.copy()
-            np.save(folder / f"free_{frame}.npy", free)
+            branch = deepcopy(checkpoint.state(case))
+            np.save(folder / f"free_{frame}.npy", forecast)
 
         progress["stage"] = "update"
         tick = time.perf_counter()
@@ -114,26 +133,31 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
                 seed=seed if obs.values.size else None,
             )
         )
-        np.save(folder / f"analysis_{frame}.npy", analysis)
+        path = folder / f"analysis_{frame}.npy"
+        if cfg.checkpoint and cfg.task == "cycle":
+            progress["stage"] = "checkpoint"
+            checkpoint.commit(path, analysis, i, method, case, branch, costs)
+        else:
+            np.save(path, analysis)
         if cfg.task == "replay":
             return
-        if i < len(batches):
-            progress.update(stage="forecast", frame=frames[i + 1])
-            start = analysis.mean(0, keepdims=True) if propagation == "mean" else analysis
-            forecast = advance(case, start, times, frame, frames[i + 1], name, costs)
-    if origin is not None:
+    if origin is not None and origin + 1 < len(batches):
+        free = np.load(folder / f"free_{frames[origin + 1]}.npy")
+        free_case = instantiate(cfg.case)
+        checkpoint.restore(free_case, branch)
         for i in range(origin + 2, len(frames)):
             progress.update(stage="free", frame=frames[i])
             free = advance(
-                case, free, times, frames[i - 1], frames[i], name + "/free", costs
+                free_case, free, times, frames[i - 1], frames[i], name + "/free", costs
             )
             np.save(folder / f"free_{frames[i]}.npy", free)
 
 
-def run(cfg, output, overrides=()):
+def run(cfg, output, overrides=(), *, resuming=False):
     cfg = OmegaConf.merge(
         dict(
             action="run",
+            checkpoint=False,
             inputs=None,
             input_id=None,
             reference=None,
@@ -152,17 +176,14 @@ def run(cfg, output, overrides=()):
             raise ValueError("Preparation writes to output=, omit inputs=")
         folder = Path(cfg.inputs)
         meta = OmegaConf.load(folder / "experiment.yaml")
-        if cfg.get("sample_info") and cfg.input_id != meta.input_id:
+        if (resuming or cfg.get("sample_info")) and cfg.input_id != meta.input_id:
             raise ValueError("Sample index does not match prepared input_id")
         for key in overrides:
             if key in ("frames", "obs_seed", "dataset", "case") or (
                 key.startswith("case.") and key[5:] not in meta.runtime_keys
             ):
                 raise ValueError(f"{key} is fixed by the prepared inputs")
-        settings = meta.case
-        for key in meta.runtime_keys:
-            settings[key] = cfg.case[key]
-        cfg.case = settings
+        cfg.case = prepared_case(folder, meta, cfg.case)
         cfg.frames, cfg.obs_seed = meta.frames, meta.obs_seed
         case = instantiate(cfg.case)
         times, batches = read_inputs(folder, meta)
@@ -203,37 +224,63 @@ def run(cfg, output, overrides=()):
         raise ValueError(
             "Use an interior forecast_origin index or null to disable free forecasts"
         )
-    cfg.run_id = datetime.now().astimezone().isoformat(timespec="microseconds")
-    cfg.policies = {}
-    OmegaConf.save(cfg, output / "config.yaml", resolve=True)
+    if not resuming:
+        cfg.run_id = datetime.now().astimezone().isoformat(timespec="microseconds")
+        cfg.policies = {}
+        save_config(cfg, output)
     refs = read_reference(cfg.reference, cfg.input_id) if cfg.score else None
     rows = []
     for name in cfg.method:
         dest = output / name
-        dest.mkdir()
+        dest.mkdir(exist_ok=resuming)
+        failure = dest / "failure.json"
+        timing = dest / "timing.json"
+        if resuming and timing.exists() and not failure.exists():
+            costs.extend(json.loads(timing.read_text()))
+            if refs is not None:
+                with (dest / "metrics.csv").open(encoding="utf-8") as f:
+                    rows.extend(csv.DictReader(f))
+            continue
+        if (
+            resuming
+            and not (dest / "checkpoint.pkl").exists()
+            and any(dest.glob("analysis_*.npy"))
+        ):
+            raise ValueError(f"Missing checkpoint for existing analyses in {dest}")
         progress = dict(stage="initialize", frame=None)
         current = []
         try:
+            case = instantiate(cfg.case)
             run_method(cfg, name, case, times, batches, first, dest, current, progress)
             if refs is not None:
                 progress.update(stage="score", frame=None)
                 rows.extend(score_method(cfg, case, times, batches, refs, dest, progress))
                 write_rows(output / "metrics.csv", rows)
-        except Exception as exc:
-            (dest / "failure.json").write_text(
-                json.dumps(dict(**progress, error=str(exc)), indent=2)
+            if failure.exists():
+                failure.rename(dest / f"failure_{time.time_ns()}.json")
+        except (Exception, KeyboardInterrupt) as exc:
+            failure.write_text(
+                json.dumps(dict(**progress, error=str(exc) or type(exc).__name__), indent=2)
             )
             raise
         finally:
-            OmegaConf.save(cfg, output / "config.yaml", resolve=True)
             costs.extend(current)
-            (dest / "timing.json").write_text(json.dumps(current, indent=2))
+            tmp = timing.with_suffix(".tmp")
+            tmp.write_text(json.dumps(current, indent=2))
+            tmp.replace(timing)
             (output / "timing.json").write_text(json.dumps(costs, indent=2))
     print(
         f"Saved {len(rows)} metric rows in {output}"
         if cfg.score
         else f"Saved states in {output}, scoring pending"
     )
+
+
+def resume(output):
+    cfg = OmegaConf.load(output / "config.yaml")
+    if not cfg.get("checkpoint") or cfg.task != "cycle":
+        raise ValueError("Resume requires a cycle started with checkpoint=true")
+    run(cfg, output, resuming=True)
 
 
 def run_suite(cfg, output, overrides):
@@ -249,6 +296,24 @@ def run_suite(cfg, output, overrides):
     if fixed.intersection(overrides):
         raise ValueError("The sample index sets inputs, references and task schedule")
     samples = select(Path(cfg.suite), cfg.split, cfg.sample)
+    # Save the entire denominator before running a solver, including unstarted jobs.
+    OmegaConf.save(
+        OmegaConf.load(Path(cfg.suite) / "dataset.yaml"), output / "dataset.yaml"
+    )
+    write_rows(
+        output / "plan.csv",
+        [
+            dict(
+                **item["sample_info"],
+                input_id=item["input_id"],
+                task=item["task"],
+                forecast_origin=item["forecast_origin"],
+                method=name,
+            )
+            for item in samples
+            for name in cfg.method
+        ],
+    )
     results = []
     for item in samples:
         key = item["sample_info"]["sample_id"]
@@ -271,6 +336,13 @@ if __name__ == "__main__":
         config_dir=str(Path(__file__).resolve().parent / "conf"), version_base="1.3"
     ):
         config = compose(config_name="config", overrides=sys.argv[1:])
+    if config.resume:
+        if len(sys.argv) != 2:
+            raise ValueError(
+                "Use resume=<run directory> alone to reuse the saved configuration"
+            )
+        resume(Path(config.resume))
+        sys.exit(0)
     folder = Path(config.output or datetime.now().strftime("runs/%Y%m%d_%H%M%S_%f"))
     folder.mkdir(parents=True, exist_ok=False)
     overrides = [arg.split("=", 1)[0].lstrip("+~") for arg in sys.argv[1:]]

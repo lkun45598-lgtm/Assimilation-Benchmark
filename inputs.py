@@ -6,6 +6,7 @@ from importlib.metadata import version
 from time import perf_counter
 
 import numpy as np
+from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 from contracts import Observation
@@ -55,6 +56,34 @@ def prepare(cfg, case, folder, reference, costs):
     )
 
 
+def file_options(folder, files):
+    return {key: str((folder / path).resolve()) for key, path in files.items()}
+
+
+def save_sequence(
+    folder, case, first, observations, refs, *, dt, dataset, obs_seed, files=None
+):
+    """Import a sequence whose first background is already at observation time."""
+    if not observations or dt <= 0:
+        raise ValueError("Expected observations and a positive first interval")
+    times = np.array([observations[0].time - dt, *(o.time for o in observations)])
+    cfg = OmegaConf.create(
+        dict(case=case, dataset=dataset, obs_seed=obs_seed, frames=list(range(len(times))))
+    )
+    return save_inputs(
+        cfg,
+        instantiate(cfg.case, **file_options(folder, files or {})),
+        folder,
+        reference_path(folder),
+        first,
+        times,
+        observations,
+        refs,
+        first=first,
+        files=files,
+    )
+
+
 def save_inputs(
     cfg,
     case,
@@ -67,13 +96,17 @@ def save_inputs(
     first=None,
     input_id=None,
     costs=None,
+    files=None,
 ):
     frames = list(cfg.frames)
     if len(observations) != len(frames) - 1 or len(refs) != len(observations):
         raise ValueError("One batch and reference required per update")
+    times = np.asarray(times[: frames[-1] + 1])
+    if len(times) != frames[-1] + 1 or not np.all(np.diff(times) > 0):
+        raise ValueError("Incomplete or unordered forecast clock")
     check(case, initial, (len(initial), *case.spec.shape))
     np.save(folder / "initial.npy", initial)
-    np.save(folder / "clock.npy", times[: frames[-1] + 1])
+    np.save(folder / "clock.npy", times)
     for i, obs in enumerate(observations, 1):
         validate_batch(obs, times[frames[i]])
         np.savez(
@@ -85,6 +118,7 @@ def save_inputs(
             channels=obs.channels,
         )
 
+    first_supplied = first is not None
     if first is None:
         if costs is None:
             costs = []
@@ -106,9 +140,14 @@ def save_inputs(
         dataset=cfg.get("dataset"),
         versions={"numpy": np.__version__, "dapper": version("dapper")},
         runtime_keys=runtime,
+        files=files or {},
         frames=frames,
         obs_seed=cfg.obs_seed,
         members=len(initial),
+        first_background="provided" if first_supplied else "advanced",
+        background_frame=frames[1],
+        observation_error="diagonal_sigma",
+        **getattr(case, "input_metadata", {}),
         state=list(spec.state),
         shape=list(spec.shape),
         axes=list(spec.axes),
@@ -127,6 +166,18 @@ def save_inputs(
         np.savez(f, input_id=meta["input_id"], fields=np.asarray(refs))
     OmegaConf.save(OmegaConf.create(meta), folder / "experiment.yaml")
     return times, observations, first, meta["input_id"]
+
+
+def prepared_case(folder, meta, options):
+    """Keep packaged solver files relocatable and machine settings local."""
+    settings = meta.case.copy()
+    for key in meta.runtime_keys:
+        if key in options:
+            settings[key] = options[key]
+        else:
+            del settings[key]  # use the plugin constructor's default
+    settings.update(file_options(folder, meta.get("files", {})))
+    return settings
 
 
 def timed_batch(obs, times, frames, i):

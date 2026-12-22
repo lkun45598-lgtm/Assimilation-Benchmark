@@ -41,6 +41,12 @@ class StationUpdate:
             device="cpu",
         )
 
+    def state_dict(self):
+        return self.rng.bit_generator.state
+
+    def load_state_dict(self, state):
+        self.rng.bit_generator.state = state
+
     def update(self, background, obs, observe):
         x = background
         if self.samples:

@@ -9,6 +9,11 @@ import numpy as np
 
 
 def integrate(job):
+    from dedalus.tools.config import config
+
+    # Use a repeatable FFT plan across fresh forecast and resume processes.
+    config["transforms-fftw"]["planning_rigor"] = "estimate"
+
     import dedalus.public as d3
     from mpi4py import MPI
 

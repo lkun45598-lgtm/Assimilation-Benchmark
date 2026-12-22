@@ -23,6 +23,12 @@ class DapperUpdate:
     def initialize(self, spec, seed):
         self.next_seed = seed
 
+    def state_dict(self):
+        return {"next_seed": self.next_seed}
+
+    def load_state_dict(self, state):
+        self.next_seed = state["next_seed"]
+
     def update(self, background, obs, observe):
         from dapper import set_seed
         from dapper.da_methods.ensemble import EnKF_analysis
