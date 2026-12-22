@@ -1,18 +1,24 @@
 """Small numerical and integration tests. No RBC archives or Dedalus required."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+from omegaconf import OmegaConf
+
 from contracts import Observation, Spec
 from methods import DapperUpdate
-from omegaconf import OmegaConf
+from report import collect, summary
 from run import run
 
 
 def batch(t, value):
-    return Observation(t, np.array([float(value)]), np.array([0.5]), np.zeros((1, 1)), ("x",))
+    return Observation(
+        t, np.array([float(value)]), np.array([0.5]), np.zeros((1, 1)), ("x",)
+    )
 
 
 class Scalar:
@@ -54,6 +60,112 @@ class PointExample:
 
 
 class TestBenchmark(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def trial(self, name, **options):
+        cfg = dict(
+            frames=[0, 1, 2, 3],
+            forecast_origin=1,
+            obs_seed=17,
+            analysis_seed=19,
+            case={"_target_": "test_benchmark.Scalar", "second": 2},
+            method={
+                "no_da": {"_target_": "methods.NoDA"},
+                "enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"},
+            },
+        )
+        folder = self.root / name
+        folder.mkdir()
+        run(OmegaConf.create({**cfg, **options}), folder)
+        return folder
+
+    def test_prepared_independent_run_and_rescore(self):
+        data = self.trial("data", action="prepare")
+        with patch.object(Scalar, "load", side_effect=AssertionError("No archive reads")):
+            group = self.trial("group", inputs=str(data))
+            single = self.trial(
+                "single",
+                inputs=str(data),
+                score=False,
+                method={"enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"}},
+            )
+        self.assertFalse((single / "metrics.csv").exists())
+        with self.assertRaisesRegex(ValueError, "--rescore"):
+            collect([single])
+        for path in (group / "enkf").glob("*.npy"):
+            np.testing.assert_array_equal(
+                np.load(path), np.load(single / "enkf" / path.name)
+            )
+        collect([single], rescore=True)
+        self.assertEqual(
+            (group / "enkf/metrics.csv").read_bytes(), (single / "metrics.csv").read_bytes()
+        )
+        self.assertEqual(len(collect([group, single])), 24)
+        other = self.trial("other", obs_seed=18)
+        with self.assertRaisesRegex(ValueError, "Different inputs"):
+            collect([group, other])
+        with self.assertRaisesRegex(ValueError, "Reference"):
+            collect([single], rescore=True, reference=self.root / "other.reference.npz")
+
+    def test_summary_keeps_free_leads_and_runs_separate(self):
+        run = self.trial("results")
+        rows = collect([run])
+        stats = summary(rows)
+        forecasts = [s for s in stats if s[1:3] == ("enkf", "T3")]
+        self.assertEqual({float(s[6]) for s in forecasts}, {1, 2})
+        self.assertEqual([s[7] for s in forecasts], [1, 1])
+        for row in forecasts:
+            self.assertAlmostEqual(row[-1], 100 * (1 - row[-2]))
+        self.assertTrue(
+            all(s[-1] is None for s in summary([r for r in rows if r["method"] == "enkf"]))
+        )
+
+    def test_single_update_without_forecast(self):
+        source = self.trial("source")
+        with patch.object(
+            Scalar, "forecast", side_effect=AssertionError("Unexpected forecast")
+        ):
+            replay = self.trial(
+                "replay",
+                inputs=str(source),
+                task="replay",
+                frame=2,
+                background_run=str(source / "no_da"),
+            )
+        rows = collect([replay])
+        self.assertEqual({(r["frame"], r["task"]) for r in rows}, {("2", "T1")})
+        np.testing.assert_array_equal(
+            np.load(replay / "enkf/background_2.npy"),
+            np.load(source / "no_da/background_2.npy"),
+        )
+
+    def test_empty_batch_and_no_free_forecast(self):
+        load = Scalar.load
+
+        def gap(case, frames, seed):
+            x, t, obs, y = load(case, frames, seed)
+            obs[1] = Observation(2, np.empty(0), np.empty(0), np.empty((0, 1)), ())
+            return x, t, obs, y
+
+        with patch.object(Scalar, "load", gap):
+            root = self.trial("gap", forecast_origin=None)
+        np.testing.assert_array_equal(
+            np.load(root / "enkf/background_2.npy"), np.load(root / "enkf/analysis_2.npy")
+        )
+        self.assertFalse(list(root.glob("*/free_*.npy")))
+
+    def test_failure_preserves_previous_method(self):
+        with patch.object(DapperUpdate, "update", side_effect=RuntimeError("example")):
+            with self.assertRaisesRegex(RuntimeError, "example"):
+                self.trial("failed")
+        root = self.root / "failed"
+        failure = json.loads((root / "enkf/failure.json").read_text())
+        self.assertEqual((failure["frame"], failure["stage"]), (1, "update"))
+        self.assertEqual({r["method"] for r in collect([root])}, {"no_da"})
+
     def test_etkf_scalar_posterior(self):
         model = DapperUpdate("Sqrt")
         model.initialize(Scalar.spec, 12)
@@ -63,35 +175,26 @@ class TestBenchmark(unittest.TestCase):
         self.assertAlmostEqual(post.var(ddof=1), 0.2)
 
     def test_cycling_and_free(self):
-        def trial(root, y):
-            cfg = OmegaConf.create(
-                dict(
-                    frames=[0, 1, 2, 3],
-                    forecast_origin=1,
-                    obs_seed=17,
-                    analysis_seed=19,
-                    case={"_target_": "test_benchmark.Scalar", "second": y},
-                    method={
-                        "no_da": {"_target_": "methods.NoDA"},
-                        "enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"},
-                        "point": {"_target_": "test_benchmark.PointExample"},
-                    },
-                )
+        def trial(name, y):
+            folder = self.trial(
+                name,
+                case={"_target_": "test_benchmark.Scalar", "second": y},
+                method={
+                    "no_da": {"_target_": "methods.NoDA"},
+                    "enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"},
+                    "point": {"_target_": "test_benchmark.PointExample"},
+                },
             )
-            root.mkdir()
-            run(cfg, root)
-            return lambda name: np.load(root / (name + ".npy"))
+            return lambda path: np.load(folder / (path + ".npy"))
 
-        with tempfile.TemporaryDirectory() as tmp:
-            a = trial(Path(tmp) / "a", 2)
-            b = trial(Path(tmp) / "b", 8)
-            np.testing.assert_array_equal(a("enkf/analysis_1"), b("enkf/analysis_1"))
-            np.testing.assert_array_equal(a("enkf/free_3"), b("enkf/free_3"))
-            self.assertFalse(np.allclose(a("enkf/background_3"), b("enkf/background_3")))
-            np.testing.assert_array_equal(a("no_da/free_3"), a("no_da/analysis_3"))
-            np.testing.assert_allclose(a("enkf/background_2"), 0.9 * a("enkf/analysis_1"))
-            self.assertEqual(a("point/analysis_1").shape, (1, 1))
-            self.assertAlmostEqual(a("point/free_3").item(), 0.5 * 0.9**2)
+        a, b = trial("a", 2), trial("b", 8)
+        np.testing.assert_array_equal(a("enkf/analysis_1"), b("enkf/analysis_1"))
+        np.testing.assert_array_equal(a("enkf/free_3"), b("enkf/free_3"))
+        self.assertFalse(np.allclose(a("enkf/background_3"), b("enkf/background_3")))
+        np.testing.assert_array_equal(a("no_da/free_3"), a("no_da/analysis_3"))
+        np.testing.assert_allclose(a("enkf/background_2"), 0.9 * a("enkf/analysis_1"))
+        self.assertEqual(a("point/analysis_1").shape, (1, 1))
+        self.assertAlmostEqual(a("point/free_3").item(), 0.5 * 0.9**2)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
-"""Shared-input comparison, cycling assimilation and free forecasts."""
+"""Prepare shared inputs, run one or more updates, and save independent results."""
 
-import csv
 import json
 import sys
 import time
@@ -8,126 +7,185 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from contracts import Algorithm, Case
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-
-def check(case, state, shape):
-    if state.shape != shape or not np.isfinite(state).all():
-        raise ValueError(f"Expected finite states with shape {shape}, got {state.shape}")
-    case.validate(state)
+from inputs import advance, check, prepare, read_inputs, read_reference, reference_path
+from report import score_method, write_rows
 
 
-def run(cfg, output):
-    case: Case = instantiate(cfg.case)
-    frames = list(cfg.frames)
-    origin = cfg.forecast_origin  # index in frames, zero is the initialization
+def replay_background(cfg, first):
+    if not cfg.background_run:
+        if cfg.frame != cfg.frames[1]:
+            raise ValueError("Later replay frames need background_run=<run>/<method>")
+        return first
+    source = Path(cfg.background_run)
+    cfg.background_run = str(source.resolve())
+    previous = OmegaConf.load(source.parent / "config.yaml")
     if (
-        len(frames) < 3
-        or frames[0] < 0
-        or not all(isinstance(i, int) for i in frames)
-        or not np.all(np.diff(frames) > 0)
-        or not 1 <= origin < len(frames) - 1
+        previous.input_id != cfg.input_id
+        or previous.task != "cycle"
+        or source.name not in previous.method
+        or (source / "failure.json").exists()
     ):
-        raise ValueError("Use increasing frame indices and an interior forecast_origin")
-    initial, times, observations, refs = case.load(frames, cfg.obs_seed)
-    if len(observations) != len(frames) - 1 or len(refs) != len(observations):
-        raise ValueError("One batch and reference required per update")
-    check(case, initial, (len(initial), *case.spec.shape))
-    np.save(output / "initial.npy", initial)
-    for i, obs in enumerate(observations, 1):
-        if (
-            obs.time != times[frames[i]]
-            or obs.values.shape != obs.sigma.shape
-            or not np.all(np.isfinite(obs.values))
-            or not np.all(np.isfinite(obs.sigma) & (obs.sigma > 0))
-        ):
-            raise ValueError(f"Invalid observation batch {i}")
-        np.savez(output / f"obs_{i}.npz", **vars(obs))
+        raise ValueError("Replay requires a cycling background from these inputs")
+    return np.load(source / f"background_{cfg.frame}.npy")
 
-    rows, costs = [], []
 
-    def advance(x, i, label):
-        clock = times[frames[i - 1] : frames[i] + 1]
-        start = time.perf_counter()
-        y = case.forecast(x, clock)
-        check(case, y, x.shape)
+def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
+    method = instantiate(cfg.method[name])
+    method.initialize(case.spec, cfg.analysis_seed)
+    background = (
+        first.mean(0, keepdims=True) if getattr(method, "point", False) else first.copy()
+    )
+    frames = cfg.frames
+    origin = cfg.forecast_origin
+    for i, obs in enumerate(batches, 1):
+        frame = frames[i]
+        if cfg.task == "replay" and frame != cfg.frame:
+            continue
+        progress.update(stage="background", frame=frame)
+        np.save(folder / f"background_{frame}.npy", background)
+        if origin is not None and i == origin + 1:
+            # The next background before its update is also the first free lead.
+            free = background.copy()
+            np.save(folder / f"free_{frame}.npy", free)
+
+        progress["stage"] = "update"
+        tick = time.perf_counter()
+        seed = getattr(method, "next_seed", None)
+        if obs.values.size:
+            analysis = method.update(
+                background.copy(), obs, lambda x, batch=obs: case.observe(x, batch)
+            )
+        else:
+            analysis = background.copy()
         costs.append(
             dict(
-                label=label,
-                frame=frames[i],
-                members=len(x),
-                seconds=time.perf_counter() - start,
+                label=name + "/update",
+                frame=frame,
+                members=len(analysis),
+                seconds=time.perf_counter() - tick,
+                observations=len(obs.values),
+                seed=seed if obs.values.size else None,
             )
         )
-        print(f"{label} frame {frames[i]} in {costs[-1]['seconds']:.2f}s", flush=True)
-        return y
-
-    # All ensemble filters receive a copy of the same first forecast.
-    first = advance(initial, 1, "shared")
-    for name, params in cfg.method.items():
-        method: Algorithm = instantiate(params)
-        method.initialize(case.spec, cfg.analysis_seed)
-        folder = output / name
-        folder.mkdir()
-        background = (
-            first.mean(0, keepdims=True) if getattr(method, "point", False) else first.copy()
-        )
-
-        def record(x, i, stage):
-            np.save(folder / f"{stage}_{frames[i]}.npy", x)
-            lead = times[frames[i]] - times[frames[origin]] if stage == "free" else 0.0
-            for metrics in case.score(x, refs[i - 1], observations[i - 1]):
-                rows.append(
-                    dict(
-                        method=name,
-                        stage=stage,
-                        frame=frames[i],
-                        time=times[frames[i]],
-                        lead=lead,
-                        **metrics,
-                    )
-                )
-
-        for i, obs in enumerate(observations, 1):
-            record(background, i, "background")
-            if i == origin + 1:
-                # The first free lead is the next background, before its update.
-                free = background.copy()
-                record(free, i, "free")
-            for arr in (obs.values, obs.positions, obs.sigma):
-                arr.setflags(write=False)
-            start = time.perf_counter()
-            if obs.values.size:
-                analysis = method.update(
-                    background.copy(), obs, lambda x, batch=obs: case.observe(x, batch)
-                )
-            else:
-                analysis = background.copy()
-            costs.append(
-                dict(
-                    label=f"{name}/update",
-                    frame=frames[i],
-                    members=len(analysis),
-                    seconds=time.perf_counter() - start,
-                )
-            )
-            check(case, analysis, background.shape)
-            record(analysis, i, "analysis")
-            if i < len(observations):
-                background = advance(analysis, i + 1, name)
+        check(case, analysis, background.shape)
+        np.save(folder / f"analysis_{frame}.npy", analysis)
+        if cfg.task == "replay":
+            return
+        if i < len(batches):
+            progress.update(stage="forecast", frame=frames[i + 1])
+            background = advance(case, analysis, times, frame, frames[i + 1], name, costs)
+    if origin is not None:
         for i in range(origin + 2, len(frames)):
-            free = advance(free, i, name + "/free")
-            record(free, i, "free")
+            progress.update(stage="free", frame=frames[i])
+            free = advance(
+                case, free, times, frames[i - 1], frames[i], name + "/free", costs
+            )
+            np.save(folder / f"free_{frames[i]}.npy", free)
 
-    with (output / "metrics.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
-    (output / "timing.json").write_text(json.dumps(costs, indent=2))
-    print(f"Saved {len(rows)} metric rows in {output}")
+
+def run(cfg, output, overrides=()):
+    cfg = OmegaConf.merge(
+        dict(
+            action="run",
+            inputs=None,
+            input_id=None,
+            reference=None,
+            score=True,
+            task="cycle",
+            frame=None,
+            background_run=None,
+        ),
+        cfg,
+    )
+    costs = []
+    if cfg.action not in ("run", "prepare") or cfg.task not in ("cycle", "replay"):
+        raise ValueError("Use action=prepare or run, task=cycle or replay")
+    if cfg.inputs:
+        if cfg.action == "prepare":
+            raise ValueError("Preparation writes to output=, omit inputs=")
+        folder = Path(cfg.inputs)
+        meta = OmegaConf.load(folder / "experiment.yaml")
+        for key in overrides:
+            if key in ("frames", "obs_seed", "dataset", "case") or (
+                key.startswith("case.") and key[5:] not in meta.runtime_keys
+            ):
+                raise ValueError(f"{key} is fixed by the prepared inputs")
+        settings = meta.case
+        for key in meta.runtime_keys:
+            settings[key] = cfg.case[key]
+        cfg.case = settings
+        cfg.frames, cfg.obs_seed = meta.frames, meta.obs_seed
+        case = instantiate(cfg.case)
+        times, batches = read_inputs(folder, meta)
+        first = np.load(folder / f"background_{cfg.frames[1]}.npy")
+        check(case, first, (meta.members, *case.spec.shape))
+        cfg.input_id = meta.input_id
+        cfg.dataset = meta.get("dataset")
+    else:
+        if cfg.task == "replay":
+            raise ValueError("Replay requires prepared inputs")
+        folder = output
+        case = instantiate(cfg.case)
+        ref = Path(cfg.reference) if cfg.reference else reference_path(folder)
+        times, batches, first, cfg.input_id = prepare(cfg, case, folder, ref, costs)
+        if cfg.action == "prepare":
+            (output / "timing.json").write_text(json.dumps(costs, indent=2))
+            print(f"Prepared {folder}, reference {ref}")
+            return
+
+    cfg.inputs = str(folder.resolve())
+    cfg.reference = str(
+        (Path(cfg.reference) if cfg.reference else reference_path(folder)).resolve()
+    )
+    if cfg.task == "replay":
+        cfg.forecast_origin = None
+        if cfg.frame is None:
+            cfg.frame = cfg.frames[1]
+        if cfg.frame not in cfg.frames[1:]:
+            raise ValueError("Choose a prepared observation frame")
+        first = replay_background(cfg, first)
+        check(case, first, (len(first), *case.spec.shape))
+    elif cfg.frame is not None or cfg.background_run:
+        raise ValueError("frame and background_run are only for task=replay")
+    elif (
+        cfg.forecast_origin is not None
+        and not 1 <= cfg.forecast_origin < len(cfg.frames) - 1
+    ):
+        raise ValueError(
+            "Use an interior forecast_origin index or null to disable free forecasts"
+        )
+    OmegaConf.save(cfg, output / "config.yaml", resolve=True)
+    refs = read_reference(cfg.reference, cfg.input_id) if cfg.score else None
+    rows = []
+    for name in cfg.method:
+        dest = output / name
+        dest.mkdir()
+        progress = dict(stage="initialize", frame=None)
+        current = []
+        try:
+            run_method(cfg, name, case, times, batches, first, dest, current, progress)
+            if refs is not None:
+                progress.update(stage="score", frame=None)
+                rows.extend(score_method(cfg, case, times, batches, refs, dest, progress))
+                write_rows(output / "metrics.csv", rows)
+        except Exception as exc:
+            (dest / "failure.json").write_text(
+                json.dumps(dict(**progress, error=str(exc)), indent=2)
+            )
+            raise
+        finally:
+            costs.extend(current)
+            (dest / "timing.json").write_text(json.dumps(current, indent=2))
+            (output / "timing.json").write_text(json.dumps(costs, indent=2))
+    print(
+        f"Saved {len(rows)} metric rows in {output}"
+        if cfg.score
+        else f"Saved states in {output}, scoring pending"
+    )
 
 
 if __name__ == "__main__":
@@ -137,5 +195,4 @@ if __name__ == "__main__":
         config = compose(config_name="config", overrides=sys.argv[1:])
     folder = Path(config.output or datetime.now().strftime("runs/%Y%m%d_%H%M%S_%f"))
     folder.mkdir(parents=True, exist_ok=False)
-    OmegaConf.save(config, folder / "config.yaml", resolve=True)
-    run(config, folder)
+    run(config, folder, [arg.split("=", 1)[0].lstrip("+~") for arg in sys.argv[1:]])

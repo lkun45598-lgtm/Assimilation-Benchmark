@@ -7,6 +7,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+
 from contracts import LocalGrid, Observation, Spec
 
 
@@ -41,6 +42,8 @@ def native_increment(delta):
 
 
 class RBC:
+    source_keys = ("truth", "projected", "native")
+    runtime_keys = ("solver_python", "workers", "timeout")
     spec = Spec(
         ("psi", "theta"),
         ("x", "z"),
@@ -62,6 +65,7 @@ class RBC:
         background_times,
         station_axis,
         sigma,
+        channels=("T", "u", "w"),
     ):
         self.truth, self.projected, self.native = truth, projected, native
         self.solver_python, self.workers = solver_python, workers
@@ -69,6 +73,11 @@ class RBC:
         self.background_times = np.array(background_times, float)
         self.sites = np.array([(x, z) for z in station_axis for x in station_axis])
         self.sigma = np.array(sigma, float)
+        self.channels = tuple(channels)
+        if len(set(channels)) != len(channels) or not set(channels) <= set(
+            self.spec.channels
+        ):
+            raise ValueError("Choose distinct channels from T, u, w")
         if (
             self.sites.size == 0
             or np.any((self.sites < 0) | (self.sites >= 1))
@@ -78,6 +87,18 @@ class RBC:
             or not np.all(self.sigma > 0)
         ):
             raise ValueError("Expected unique native grid sites and three positive sigmas")
+
+    def station_batch(self, time, clean, rng):
+        # Draw in canonical order so ablations retain exactly the same sensor noise.
+        noisy = clean + rng.normal(size=clean.shape) * self.sigma
+        indices = [self.spec.channels.index(c) for c in self.channels]
+        return Observation(
+            float(time),
+            noisy[:, indices].ravel(),
+            np.tile(self.sigma[indices], len(clean)),
+            np.repeat(self.sites, len(indices), axis=0),
+            self.channels * len(clean),
+        )
 
     def load(self, frames, seed):
         with h5py.File(self.native) as f:
@@ -114,17 +135,7 @@ class RBC:
                     [fine[key][frame][x, z] for key in ("theta", "u", "w")], axis=1
                 ).astype(float)
                 clean[:, 0] += 1 - self.sites[:, 1]
-                std = np.tile(self.sigma, len(x))
-                y = clean.ravel() + rng.normal(size=std.size) * std
-                batches.append(
-                    Observation(
-                        float(times[frame]),
-                        y,
-                        std,
-                        np.repeat(self.sites, 3, axis=0),
-                        self.spec.channels * len(x),
-                    )
-                )
+                batches.append(self.station_batch(times[frame], clean, rng))
         return initial, times, batches, reference
 
     @staticmethod
@@ -183,24 +194,30 @@ class RBC:
         if len(fields) > 1:
             spread = fields.std(0, ddof=1)
             crps = crps_ens(reference, fields)
-        sites = np.zeros((64, 64), bool)
-        sites[tuple(np.rint(obs.positions.T * 64).astype(int))] = True
-        for region, mask in (
-            ("all", np.ones_like(sites)),
-            ("stations", sites),
-            ("unobserved", ~sites),
-        ):
-            if not mask.any():
-                continue
-            for k, name in enumerate(RBC.spec.channels):
+        x, z = np.rint(obs.positions.T * 64).astype(int)
+        sites = np.zeros(RBC.spec.shape[1:], bool)
+        sites[x, z] = True
+        for k, name in enumerate(RBC.spec.channels):
+            selected = np.asarray(obs.channels, dtype=str) == name
+            direct = np.zeros_like(sites)
+            direct[x[selected], z[selected]] = True
+            for region, mask in (
+                ("all", np.ones_like(sites)),
+                ("stations", sites),
+                ("off_station", ~sites),
+                ("direct", direct),
+                ("not_direct", ~direct),
+            ):
+                count = int(mask.sum())
 
                 def rms(v):
-                    return float(np.sqrt(np.mean(v[k, mask] ** 2)))
+                    return float(np.sqrt(np.mean(v[k, mask] ** 2))) if count else None
 
                 yield dict(
                     region=region,
+                    count=count,
                     channel=name,
                     rmse=rms(error),
                     spread=rms(spread) if len(fields) > 1 else None,
-                    crps=float(crps[k, mask].mean()) if len(fields) > 1 else None,
+                    crps=float(crps[k, mask].mean()) if count and len(fields) > 1 else None,
                 )

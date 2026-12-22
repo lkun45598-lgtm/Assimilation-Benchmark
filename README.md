@@ -24,11 +24,11 @@ python -m pip install -r requirements.txt
 python -m unittest -v
 ```
 
-The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius.
+The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius. They also cover independent runs, offline scoring, replay, missing observations, temperature-only masks and failure reporting.
 
 ## Run RBC
 
-The RBC case needs three external HDF5 files and a Python interpreter with [Dedalus](https://dedalus-project.readthedocs.io/en/latest/pages/installation.html) and mpi4py. The archives are not distributed in this repository. The solver runs in a separate process, so its Python version can differ from that of the benchmark. The tested solver used Dedalus 3.0.5 on Python 3.10.
+Preparing the RBC case needs three external HDF5 files and a Python interpreter with [Dedalus](https://dedalus-project.readthedocs.io/en/latest/pages/installation.html) and mpi4py. The archives are not distributed in this repository. The solver runs in a separate process, so its Python version can differ from that of the benchmark. The tested solver used Dedalus 3.0.5 on Python 3.10.
 
 ```bash
 export DEDALUS_PYTHON=/path/to/dedalus-env/bin/python
@@ -54,7 +54,69 @@ python run.py 'method=[enkf,etkf]' 'frames=[0,30,60,90]' output=runs/comparison
 
 The runner uses Hydra's composition API. Defaults live in [conf/config.yaml](conf/config.yaml) and [conf/case/rbc.yaml](conf/case/rbc.yaml). A run creates a new directory under `runs/`. An explicit output directory must not already exist.
 
-### Inputs
+## Prepare once and compare independent runs
+
+Use the same prepared directory for every method in a comparison. Each preparation gets a distinct input ID, even when the seeds match. Set the four environment variables above for the initial preparation. The optional `dataset` label identifies your source trajectory or data release.
+
+```bash
+python run.py action=prepare dataset=rbc_v1 output=inputs/rbc01
+
+# These runs can happen on different days. Only the solver environment is needed for forecasting.
+python run.py inputs=inputs/rbc01 method=no_da output=runs/base
+python run.py inputs=inputs/rbc01 method=letkf output=runs/local
+
+# Write the per-frame table and a separate summary. No solver runs here.
+python report.py runs/base runs/local --output results.csv > summary.csv
+
+# Or select several methods in one process.
+python run.py inputs=inputs/rbc01 'method=[no_da,enkf,etkf,letkf]' output=runs/group
+```
+
+Preparation reads the HDF5 archives once and integrates the initial ensemble to the first observation. The following files are sufficient to start an independent run.
+
+| Prepared file | Contents |
+| --- | --- |
+| `experiment.yaml` | Input ID, case settings, state layout, time unit, observation seed, frame indices and member count |
+| `initial.npy` | Original ensemble in restart variables |
+| `clock.npy` | Output times through the final frame, including intermediate targets used by the solver |
+| `obs_1.npz`, `obs_2.npz`, … | One batch per update in frame order, with time, values, sigma, positions and channel names |
+| `background_30.npy` | Shared first forecast, named for the first observation frame |
+
+Keep the sibling **`inputs/rbc01.reference.npz`** with the evaluator. The default local workflow reads it to score results. For a participant without the reference, distribute only the prepared directory and use `score=false`. Transfer the resulting run directory back for evaluation. The evaluator can supply relocated inputs and the matching reference.
+
+```bash
+python run.py inputs=inputs/rbc01 method=etkf score=false output=runs/submission
+python report.py runs/submission --rescore --inputs inputs/rbc01 \
+  --reference inputs/rbc01.reference.npz > submission.csv
+```
+
+`--rescore` recomputes and replaces the metric tables from saved states without calling the solver. The input ID must match the reference and run. The report accepts **run directories** containing `config.yaml`. Merge only identical input versions, replay sources, tasks and forecast schedules. The summary preserves separate runs, variables, regions, stages and forecast leads. It reports mean per-frame RMSE and the percentage decrease relative to a single matching nonzero `no_da` baseline. With no unique baseline that field stays empty.
+
+Treat prepared files as immutable. To change the observation set, time grid, model settings or data, prepare a new directory. With `inputs=`, the RBC runtime still accepts `case.workers`, `case.timeout` and `case.solver_python`. For a quick experiment without `inputs=`, the runner prepares the input files inside its run directory and saves the reference next to it. Use explicit preparation when sharing inputs.
+
+### Fixed-background replay (T1)
+
+```bash
+# First frame, directly from prepared inputs
+python run.py task=replay inputs=inputs/rbc01 method=etkf output=runs/first
+
+# Later frame, using the NoDA background saved above
+python run.py task=replay inputs=inputs/rbc01 frame=60 \
+  background_run=runs/base/no_da 'method=[etkf,letkf]' output=runs/replay60
+```
+
+Replay reads a single shared background and applies one fresh update per method. It needs neither the original archives nor Dedalus. A later frame requires the **method directory** of a cycling run on the same input. Methods are initialized with `analysis_seed`. Prior method history, including earlier random draws, is not restored.
+
+### Temperature-only observations
+
+```bash
+python run.py action=prepare 'case.channels=[T]' output=inputs/temperature
+python run.py inputs=inputs/temperature output=runs/temperature
+```
+
+Choose any subset of `[T,u,w]`. The station generator draws all three errors in the original order before selecting channels. With identical sites, frames and seed, the retained readings are identical. `case.channels=[]` exercises the empty-batch path. The runner skips the update and copies the forecast unchanged.
+
+## RBC data and model
 
 The default paths are under `data/rbc/`. Arrays use **x, z** spatial order. Times are in free-fall units. The first two files share the same clock. The native background archive has its own clock.
 
@@ -76,23 +138,33 @@ The runner calls the [DAPPER 1.9.0 LETKF analysis](https://github.com/nansencent
 
 The RBC adapter projects the velocity increments onto divergence-free Fourier modes, recovers the streamfunction increment and removes mean and Nyquist modes from both restart increments. This projection can affect cells beyond the direct observation support.
 
-### What the run measures
+### Cycling (T2) and free forecasts (T3)
 
-- **Shared first update.** All four methods start from an identical frame-30 background. Comparing their first analyses isolates one update.
+- **Shared first forecast.** Every ensemble method receives an identical copy of the frame-30 background. Single-state methods start from its mean.
 - **Cycling.** The solver propagates each method's own analysis to the next observation. The default updates are at frames 30, 60 and 90.
-- **Free forecast.** `forecast_origin=1` selects the analysis at `frames[1]`. The first lead is the next background before its update. The branch continues to frame 90 without assimilating the frame-60 observations.
+- **Free forecast.** `forecast_origin=1` selects the analysis at `frames[1]`. The first free lead reuses the next background before its update. The branch continues to frame 90 without assimilating later observations. Set `forecast_origin=null` to disable this branch.
 
-### Outputs
+### Outputs and scoring
 
 | Path within a run | Contents |
 | --- | --- |
-| `config.yaml` | Resolved settings, paths and seeds |
-| `initial.npy`, `obs_*.npz` | Shared initial ensemble and noisy observation batches |
-| `<method>/{background,analysis,free}_<frame>.npy` | Restart states [member, channel, x, z] |
-| `metrics.csv` | One row per method, stage, frame, region and physical variable |
-| `timing.json` | Forecast and update times, including worker startup for forecasts |
+| `config.yaml` | Input ID, resolved paths, task, methods, parameters and seeds |
+| `<method>/{background,analysis,free}_<frame>.npy` | Restart states [member, channel, x, z] for the requested task |
+| `<method>/metrics.csv`, `<method>/timing.json` | Per-method scores and execution costs |
+| `metrics.csv`, `timing.json` | Combined records for this invocation |
+| `<method>/failure.json` | Stage, frame when available, and error if a method failed |
 
-RMSE measures the error of the ensemble mean against the projected reference. Spread is the spatial RMS of the sample standard deviation. CRPS scores the empirical ensemble distribution. The regions are the full grid, station cells and all remaining cells. Station scores compare with the projected reference, not the noisy measurements. Spread and CRPS are empty for single-state methods.
+Each method saves its own results before the next method starts. A failure stops the command with a nonzero exit status. The report excludes failed and incomplete methods and lists them on stderr. Use `--rescore` for results that were produced with `score=false`.
+
+RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. CRPS scores the empirical distribution. Single-state methods leave spread and CRPS empty. Empty groups have a count of zero and blank scores.
+
+| Region | Support for each channel |
+| --- | --- |
+| `all` | Entire grid |
+| `stations`, `off_station` | Cells with any reading and their complement. Older tables called the complement `unobserved`. |
+| `direct`, `not_direct` | Cells with a reading of the specific channel and their complement |
+
+For 16 temperature-only stations on a 64² grid, T has 16 direct cells and 4,080 remaining cells. Each velocity has zero direct cells and 4,096 remaining cells. These overlapping regions are scored separately. Free-forecast regions describe the target-time observation layout for evaluation only. Free forecasts use zero new readings.
 
 ## Add a method
 
@@ -123,6 +195,8 @@ Run `python run.py 'method=[no_da,mine]'`. For a learned method, pass the checkp
 Create a package in `cases/<name>/`, implement the case interface in [contracts.py](contracts.py), then point `conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `python run.py case=<name>`.
 
 For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
+
+The input writer omits the values of case attributes named in `source_keys` and `runtime_keys` from the public case settings. The case must accept `None` for omitted source paths when using prepared inputs. Runtime keys take their local values from the case configuration. Each observation frame must have a matching reference field of consistent shape. Only load trusted Hydra configurations and run directories.
 
 To support LETKF, supply a `LocalGrid` in the case's `Spec`. It maps native states to co-located fields, converts field increments back to native increments and computes distances from flattened grid points to observation positions. Other methods can omit it. For a case without a local grid, select methods explicitly, e.g. `'method=[no_da,enkf,etkf]'`.
 

@@ -3,6 +3,14 @@ defaults:
   - method: [no_da, enkf, etkf, letkf]
   - _self_
 
+action: run
+dataset: null
+inputs: null
+reference: null
+score: true
+task: cycle
+frame: null
+background_run: null
 frames: [0, 30, 60, 90]
 forecast_origin: 1
 obs_seed: 901

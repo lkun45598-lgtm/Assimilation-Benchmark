@@ -4,6 +4,8 @@ __pycache__/
 .env
 data/
 runs/
+inputs/
+references/
 *.log
 *.h5
 *.npy

@@ -27,6 +27,32 @@ class TestRBC(unittest.TestCase):
         self.assertEqual(distances.reshape(64, 64)[63, 1], 1)
         self.assertEqual(distances.reshape(64, 64)[0, 63], 2)
 
+    def test_channel_selection_and_masks(self):
+        config_dir = Path(__file__).resolve().parents[2] / "conf"
+        with initialize_config_dir(config_dir=str(config_dir), version_base="1.3"):
+            cfg = compose(config_name="config")
+        full, temp = instantiate(cfg.case), instantiate(cfg.case, channels=["T"])
+        rng, other = np.random.default_rng(901), np.random.default_rng(901)
+        for t in (1, 2, 3):
+            clean = np.full((16, 3), t)
+            all_obs = full.station_batch(t, clean, rng)
+            obs = temp.station_batch(t, clean, other)
+            np.testing.assert_array_equal(obs.values, all_obs.values[::3])
+            np.testing.assert_array_equal(obs.positions, all_obs.positions[::3])
+            np.testing.assert_array_equal(obs.sigma, all_obs.sigma[::3])
+        states = np.zeros((2, *full.spec.shape))
+        rows = {
+            (r["region"], r["channel"]): r
+            for r in temp.score(states, np.zeros((3, 64, 64)), obs)
+        }
+        self.assertEqual(rows["direct", "T"]["count"], 16)
+        self.assertEqual(rows["not_direct", "T"]["count"], 4080)
+        for name in ("u", "w"):
+            self.assertEqual(rows["stations", name]["count"], 16)
+            self.assertEqual(rows["not_direct", name]["count"], 4096)
+            self.assertEqual(rows["direct", name]["count"], 0)
+            self.assertIsNone(rows["direct", name]["rmse"])
+
     def test_unlimited_letkf_recovers_global_etkf(self):
         x, z = np.mgrid[:64, :64] * (2 * np.pi / 64)
         rng = np.random.default_rng(11)
