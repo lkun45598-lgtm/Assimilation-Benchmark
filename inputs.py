@@ -1,5 +1,6 @@
 """Prepare once. Only the evaluator needs the separate reference archive."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version
 from time import perf_counter
@@ -11,7 +12,12 @@ from contracts import Observation
 
 
 def check(case, state, shape):
-    if state.shape != shape or not np.isfinite(state).all():
+    if (
+        state.shape != shape
+        or not len(state)
+        or state.dtype.kind != "f"
+        or not np.isfinite(state).all()
+    ):
         raise ValueError(f"Expected finite states with shape {shape}, got {state.shape}")
     case.validate(state)
 
@@ -44,6 +50,25 @@ def prepare(cfg, case, folder, reference, costs):
     ):
         raise ValueError("Use increasing nonnegative frame indices")
     initial, times, observations, refs = case.load(frames, cfg.obs_seed)
+    return save_inputs(
+        cfg, case, folder, reference, initial, times, observations, refs, costs=costs
+    )
+
+
+def save_inputs(
+    cfg,
+    case,
+    folder,
+    reference,
+    initial,
+    times,
+    observations,
+    refs,
+    first=None,
+    input_id=None,
+    costs=None,
+):
+    frames = list(cfg.frames)
     if len(observations) != len(frames) - 1 or len(refs) != len(observations):
         raise ValueError("One batch and reference required per update")
     check(case, initial, (len(initial), *case.spec.shape))
@@ -51,9 +76,21 @@ def prepare(cfg, case, folder, reference, costs):
     np.save(folder / "clock.npy", times[: frames[-1] + 1])
     for i, obs in enumerate(observations, 1):
         validate_batch(obs, times[frames[i]])
-        np.savez(folder / f"obs_{i}.npz", **vars(obs))
+        np.savez(
+            folder / f"obs_{i}.npz",
+            time=obs.time,
+            values=obs.values,
+            sigma=obs.sigma,
+            positions=obs.positions,
+            channels=obs.channels,
+        )
 
-    first = advance(case, initial, times, frames[0], frames[1], "shared", costs)
+    if first is None:
+        if costs is None:
+            costs = []
+        first = advance(case, initial, times, frames[0], frames[1], "shared", costs)
+    else:
+        check(case, first, initial.shape)
     np.save(folder / f"background_{frames[1]}.npy", first)
     # Keep source paths and machine-specific settings out of the public input.
     settings = OmegaConf.to_container(cfg.case, resolve=True)
@@ -63,9 +100,8 @@ def prepare(cfg, case, folder, reference, costs):
         settings[key] = None
     spec = case.spec
     meta = dict(
-        input_id=folder.name
-        + "-"
-        + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
+        input_id=input_id
+        or folder.name + "-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"),
         case=settings,
         dataset=cfg.get("dataset"),
         versions={"numpy": np.__version__, "dapper": version("dapper")},
@@ -78,12 +114,23 @@ def prepare(cfg, case, folder, reference, costs):
         axes=list(spec.axes),
         time_unit=spec.time_unit,
         channels=list(spec.channels),
+        observed=list(dict.fromkeys(c for obs in observations for c in obs.channels)),
+        targets=list(spec.targets),
+        coordinates=[list(axis) for axis in spec.coordinates],
+        coordinate_system=spec.coordinate_system,
+        boundaries=list(spec.boundaries),
+        units=dict(spec.units),
+        parameters=dict(spec.parameters),
     )
     reference.parent.mkdir(parents=True, exist_ok=True)
     with reference.open("xb") as f:
         np.savez(f, input_id=meta["input_id"], fields=np.asarray(refs))
     OmegaConf.save(OmegaConf.create(meta), folder / "experiment.yaml")
     return times, observations, first, meta["input_id"]
+
+
+def timed_batch(obs, times, frames, i):
+    return replace(obs, dt=float(times[frames[i]] - times[frames[i - 1]]))
 
 
 def read_inputs(folder, meta):

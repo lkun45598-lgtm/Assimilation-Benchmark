@@ -1,0 +1,3 @@
+no_da_point:
+  _target_: methods.NoDA
+  point: true

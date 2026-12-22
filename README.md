@@ -2,7 +2,7 @@
 
 Compare data assimilation updates under a common forecast model. Each run shares the initial ensemble and observations across methods, then lets each analysis drive its own next forecast.
 
-The first case is **two-dimensional homogeneous Rayleigh–Bénard convection (RBC)**. It uses a doubly periodic Dedalus solver and four baselines.
+The example case is **two-dimensional homogeneous Rayleigh–Bénard convection (RBC)**. It uses a doubly periodic Dedalus solver and four default baselines. A [CPU example](#try-the-ai-interface-on-cpu) exercises learned updates without the external data or solver.
 
 | Method | Update |
 | --- | --- |
@@ -25,6 +25,27 @@ python -m unittest -v
 ```
 
 The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius. They also cover independent runs, offline scoring, replay, missing observations, temperature-only masks and failure reporting.
+
+### Try the AI interface on CPU
+
+Generate two analytic samples and score a single update (T1). This uses only the repository and the packages installed above. The generator writes a new directory, so choose a fresh path on subsequent runs.
+
+```bash
+python -m examples.make_demo data/demo
+python run.py suite=data/demo split=example \
+  'method=[no_da,no_da_point,ai_point,ai_ensemble,ai_samples]' output=runs/demo
+python report.py runs/demo/full > runs/demo/full.csv
+```
+
+Check the `analysis` rows for channel `T`, region `all` and task `T1`. The table gives expected RMSE with the default seeds, rounded to nine decimal places. Use an absolute tolerance of 1e-8.
+
+| Sample | `no_da_point` | `ai_point` | `ai_ensemble` | `ai_samples` |
+| --- | ---: | ---: | ---: | ---: |
+| `full` | 0.000847050 | 0.001246042 | 0.001325018 | 0.001285395 |
+
+The other sample, `temperature`, measures only T and still scores T, u and w. The [generator](examples/make_demo.py) constructs periodic fields analytically and uses a prescribed background. These examples test the data path without integrating the equations. They are unsuitable for ranking methods.
+
+[StationUpdate](examples/learned.py) is one small NumPy model with three configurations. It fits a linear readout on three fixed tanh features of the normalized innovation, using synthetic Laplace background errors and Gaussian sensor noise. Run `python -m examples.learned` to reproduce the [weights](examples/weights.json). The sampler adds Gaussian residuals using the fitted residual scale. Its draws exercise the sample interface and have no claim to posterior calibration. The adapter requires grid-aligned observations and averages repeated corrections at a cell in physical units.
 
 ## Run RBC
 
@@ -76,7 +97,7 @@ Preparation reads the HDF5 archives once and integrates the initial ensemble to 
 
 | Prepared file | Contents |
 | --- | --- |
-| `experiment.yaml` | Input ID, case settings, state layout, time unit, observation seed, frame indices and member count |
+| `experiment.yaml` | Input ID, case settings, state layout, coordinates, observed channels, scoring targets, time unit, observation seed, frames and member count |
 | `initial.npy` | Original ensemble in restart variables |
 | `clock.npy` | Output times through the final frame, including intermediate targets used by the solver |
 | `obs_1.npz`, `obs_2.npz`, … | One batch per update in frame order, with time, values, sigma, positions and channel names |
@@ -90,9 +111,34 @@ python report.py runs/submission --rescore --inputs inputs/rbc01 \
   --reference inputs/rbc01.reference.npz > submission.csv
 ```
 
-`--rescore` recomputes and replaces the metric tables from saved states without calling the solver. The input ID must match the reference and run. The report accepts **run directories** containing `config.yaml`. Merge only identical input versions, replay sources, tasks and forecast schedules. The summary preserves separate runs, variables, regions, stages and forecast leads. It reports mean per-frame RMSE and the percentage decrease relative to a single matching nonzero `no_da` baseline. With no unique baseline that field stays empty.
+`--rescore` recomputes and replaces the metric tables from saved states without calling the solver. The input ID must match the reference and run. The report accepts **run directories** containing `config.yaml`. Merge only identical input versions, replay sources, tasks and forecast schedules. The summary preserves separate runs, variables, regions, stages and forecast leads. It reports mean per-frame RMSE and the percentage decrease relative to one matching nonzero NoDA control. The summary identifies that run and method. Point methods normally match `no_da_point`, ensemble methods match `no_da`. A match requires the same background access and, for cycling, the same propagation policy and forecast count. Missing, repeated or incompatible controls leave improvement blank. Older runs without policy metadata retain absolute scores.
 
 Treat prepared files as immutable. To change the observation set, time grid, model settings or data, prepare a new directory. With `inputs=`, the RBC runtime still accepts `case.workers`, `case.timeout` and `case.solver_python`. For a quick experiment without `inputs=`, the runner prepares the input files inside its run directory and saves the reference next to it. Use explicit preparation when sharing inputs.
+
+### Evaluate a dataset release
+
+An indexed release groups prepared inputs. A single prepared directory still works with `inputs=`. Keep paths in the index relative to the release root.
+
+- `dataset.yaml` gives `name` and `version`. Include the source, license, case version, split rules and scoring protocol with any release.
+- `samples.csv` maps each sample to one prepared input and one task. Use the exact `input_id` in that input's `experiment.yaml`. Keep it unchanged when moving the package.
+- Each input's `frames` and `clock.npy` define the scheduled observations and scoring times. For `cycle`, `forecast_origin` is an index into `frames` or blank to disable T3. For `replay`, leave it blank to use the first prepared background. Use standalone replay for later backgrounds.
+
+```csv
+sample_id,split,trajectory_id,scenario,task,forecast_origin,input_id,inputs,reference
+full,example,analytic,full,replay,,station-demo-v1-full,full,full.reference.npz
+temperature,example,analytic,temperature,replay,,station-demo-v1-temperature,temperature,temperature.reference.npz
+```
+
+The generated demo includes this index. For a new release, use a unique directory-safe sample ID for each row. Assign all variants of one trajectory, including windows with shared history or forecast targets, to one of `example`, `train`, `validation` or `test`. The [index reader](dataset.py) rejects a trajectory ID or input ID spanning splits, even when selecting one sample. Authors must identify shared sources correctly. The reader cannot infer duplicated physics from renamed files.
+
+```bash
+# Evaluate one sample in separate runs, then compare it locally.
+python run.py suite=data/demo split=example sample=full method=no_da_point output=runs/control
+python run.py suite=data/demo split=example sample=full method=ai_samples output=runs/model
+python report.py runs/control/full runs/model/full
+```
+
+`split` defaults to `test`. Omit `sample` to run every row in that split. Each sample gets a fresh method instance, the configured seed and its own output directory. The suite records failures in `status.csv`, continues with the remaining samples and exits nonzero if any failed. Compare the same sample across runs. Summaries keep trajectories separate. Withheld references work with `score=false` and the same per-sample `--rescore` workflow as above.
 
 ### Fixed-background replay (T1)
 
@@ -140,7 +186,7 @@ The RBC adapter projects the velocity increments onto divergence-free Fourier mo
 
 ### Cycling (T2) and free forecasts (T3)
 
-- **Shared first forecast.** Every ensemble method receives an identical copy of the frame-30 background. Single-state methods start from its mean.
+- **Shared first forecast.** Each ensemble method receives an identical copy of the frame-30 background. Single-state methods start from its mean.
 - **Cycling.** The solver propagates each method's own analysis to the next observation. The default updates are at frames 30, 60 and 90.
 - **Free forecast.** `forecast_origin=1` selects the analysis at `frames[1]`. The first free lead reuses the next background before its update. The branch continues to frame 90 without assimilating later observations. Set `forecast_origin=null` to disable this branch.
 
@@ -148,15 +194,15 @@ The RBC adapter projects the velocity increments onto divergence-free Fourier mo
 
 | Path within a run | Contents |
 | --- | --- |
-| `config.yaml` | Input ID, resolved paths, task, methods, parameters and seeds |
+| `config.yaml` | Run and input IDs, sample metadata, resolved paths, method policies, parameters and seeds |
 | `<method>/{background,analysis,free}_<frame>.npy` | Restart states [member, channel, x, z] for the requested task |
-| `<method>/metrics.csv`, `<method>/timing.json` | Per-method scores and execution costs |
+| `<method>/metrics.csv`, `<method>/timing.json` | Per-method scores and update / solver timings with member counts |
 | `metrics.csv`, `timing.json` | Combined records for this invocation |
 | `<method>/failure.json` | Stage, frame when available, and error if a method failed |
 
-Each method saves its own results before the next method starts. A failure stops the command with a nonzero exit status. The report excludes failed and incomplete methods and lists them on stderr. Use `--rescore` for results that were produced with `score=false`.
+Each method saves its own results before the next method starts. A failure stops that sample with a nonzero command exit status. The report excludes failed and incomplete methods and lists them on stderr. Use `--rescore` for results that were produced with `score=false`.
 
-RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. CRPS scores the empirical distribution. Single-state methods leave spread and CRPS empty. Empty groups have a count of zero and blank scores.
+RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. CRPS scores the empirical distribution. Stages with a single member leave spread and CRPS empty, including forecasts of a sample mean. Empty groups have a count of zero and blank scores.
 
 | Region | Support for each channel |
 | --- | --- |
@@ -168,27 +214,64 @@ For 16 temperature-only stations on a 64² grid, T has 16 direct cells and 4,080
 
 ## Add a method
 
-Implement the two methods in [contracts.py](contracts.py). The runner passes a native array with a leading member axis. `observe(background)` returns one predicted value per member and observation. The adapter returns a complete restart state of the same shape. For example, add `my_method.py`:
+Implement the two hooks in [contracts.py](contracts.py). A plugin receives the current background, observations and forward observation operator. The case owns the solver. The evaluator owns the reference.
+
+| Value | Meaning |
+| --- | --- |
+| `initialize(spec, seed)` | Load weights and reset private random state and memory once per sample. Optional `self.provenance` is a YAML-compatible record for training source, preprocessing, checkpoint ID and device. |
+| `spec` | Native `state`, axis order, shape, diagnostic `channels`, scoring `targets`, time unit and optional coordinates, boundaries, units, physical parameters and `local_grid` conversions |
+| `background` | Read-only floating array `[N, C, *space]` in native units. N counts members of one trajectory. |
+| `obs.time`, `obs.dt` | Physical time and elapsed time since the previous scheduled opportunity, including gaps |
+| `obs.values`, `obs.sigma`, `obs.positions`, `obs.channels` | M aligned readings, independent error standard deviations, coordinates `[M, D]` and channel names. M can change. Preserve repeated readings and distinguish missing data from measured zeros. |
+| `observe(X)` | Predicted noiseless observations `[len(X), M]` for candidate states in the current batch order |
+| `update(...)` result | Complete finite floating restart array `[K, C, *space]`. Undo normalization and convert increments to native units before returning. The case validates physical constraints. |
+
+The runner reads three optional attributes after initialization. `point=True` supplies the forecast mean with its member axis intact. Otherwise the method sees the ensemble. `samples` sets K, defaulting to the visible count. `propagation` defaults to `mean` for point inputs and `members` for ensemble inputs.
+
+| Config | Visible background | Analysis | Next forecast |
+| --- | --- | --- | --- |
+| [ai_point](conf/method/ai_point.yaml) | Mean | One state | One state |
+| [ai_ensemble](conf/method/ai_ensemble.yaml) | N members | N updated members | All N |
+| [ai_samples](conf/method/ai_samples.yaml) | Mean | K draws | Their mean by default |
+
+```bash
+# Compare the three forms against matched controls on a prepared RBC trajectory.
+python run.py inputs=inputs/rbc01 'method=[no_da,no_da_point,ai_point,ai_ensemble,ai_samples]'
+
+# Generate eight draws per update, propagate all eight and expose their mean next time.
+python run.py inputs=inputs/rbc01 method=ai_samples \
+  method.ai_samples.samples=8 method.ai_samples.propagation=members
+
+# Condition on the entire ensemble, then generate and propagate four members.
+python run.py inputs=inputs/rbc01 method=ai_samples \
+  method.ai_samples.point=false method.ai_samples.propagation=members
+```
+
+The solver advances the chosen states before the next reduction. T3 keeps all propagated members. A cycle requiring an ensemble cannot reconstruct it from a single propagated mean. Empty batches skip the plugin and preserve the propagated states. No samples are fabricated to meet K. Prediction-only gaps therefore have no update callback.
+
+For a custom plugin, create `my_method.py` and use the following minimal identity update to test wiring.
 
 ```python
 class MyUpdate:
+    point = True
+
     def initialize(self, spec, seed):
         self.spec = spec
 
     def update(self, background, obs, observe):
         innovation = obs.values[None, :] - observe(background)
-        # Replace this identity baseline with your correction.
+        # Replace this identity update with the model's native-state correction.
         return background
 ```
 
-Add `conf/method/mine.yaml`:
+Register it in `conf/method/mine.yaml`.
 
 ```yaml
 mine:
   _target_: my_method.MyUpdate
 ```
 
-Run `python run.py 'method=[no_da,mine]'`. For a learned method, pass the checkpoint path through the method config and load it once in `initialize`. Set the class attribute `point = True` for a deterministic model that consumes the mean of the first forecast and then propagates one state. A network predicting physical fields must map them back into valid solver variables. Training and checkpoint selection are external to the runner.
+Run `python run.py suite=data/demo split=example 'method=[no_da_point,mine]'`. Keep checkpoint paths, devices, precision and sampling parameters in the method configuration. Tensor conversion, feature construction and model training belong in the adapter or external training code. For RBC, `spec.local_grid.to_native_increment` converts increments in T, u and w to corrections in ψ and θ.
 
 ## Add a physical system
 
@@ -200,7 +283,7 @@ The input writer omits the values of case attributes named in `source_keys` and 
 
 To support LETKF, supply a `LocalGrid` in the case's `Spec`. It maps native states to co-located fields, converts field increments back to native increments and computes distances from flattened grid points to observation positions. Other methods can omit it. For a case without a local grid, select methods explicitly, e.g. `'method=[no_da,enkf,etkf]'`.
 
-This version supports sequential, same-shape updates with diagonal observation errors. The plugin API passes the current batch and a forward observation function. It assumes trusted local code and does not sandbox third-party submissions. Windowed smoothers, training pipelines and parameter estimation require additional interfaces.
+This version supports sequential updates in native state space with diagonal observation errors. The plugin API passes the current batch and a forward observation function. It assumes trusted local code and does not sandbox third-party submissions. Windowed smoothers, training pipelines and parameter estimation require additional interfaces.
 
 ## Dependencies and license
 

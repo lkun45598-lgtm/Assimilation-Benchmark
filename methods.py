@@ -4,6 +4,9 @@ import numpy as np
 
 
 class NoDA:
+    def __init__(self, point=False):
+        self.point = point
+
     def initialize(self, spec, seed):
         pass
 

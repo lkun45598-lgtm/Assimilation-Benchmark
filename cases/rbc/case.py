@@ -51,6 +51,14 @@ class RBC:
         ("T", "u", "w"),
         "Tff",
         LocalGrid(physical, native_increment, grid_distances),
+        targets=("T", "u", "w"),
+        coordinates=(tuple(i / 64 for i in range(64)),) * 2,
+        coordinate_system="Cartesian unit square",
+        boundaries=("periodic", "periodic"),
+        units=tuple(
+            (key, "nondimensional") for key in ("x", "z", "psi", "theta", "T", "u", "w")
+        ),
+        parameters=(("Ra", 6.2e7), ("Pr", 1.0)),
     )
 
     def __init__(
@@ -141,7 +149,7 @@ class RBC:
     @staticmethod
     def observe(states, obs):
         i, j = np.rint(obs.positions.T * 64).astype(int)
-        c = np.array([RBC.spec.channels.index(k) for k in obs.channels])
+        c = np.array([RBC.spec.channels.index(k) for k in obs.channels], dtype=int)
         return physical(states)[:, c, i, j]
 
     @staticmethod

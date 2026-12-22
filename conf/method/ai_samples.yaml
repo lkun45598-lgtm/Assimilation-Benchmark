@@ -1,0 +1,5 @@
+ai_samples:
+  _target_: examples.learned.StationUpdate
+  point: true
+  samples: 4
+  propagation: mean

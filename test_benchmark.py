@@ -1,6 +1,7 @@
 """Small numerical and integration tests. No RBC archives or Dedalus required."""
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +58,22 @@ class PointExample:
 
     def update(self, background, obs, observe):
         return background + 0.5 * (obs.values - observe(background))
+
+
+class Draws:
+    point = True
+    samples = 2
+
+    def __init__(self, propagation):
+        self.propagation = propagation
+
+    def initialize(self, spec, seed):
+        pass
+
+    def update(self, background, obs, observe):
+        if obs.dt != 1 or background.flags.writeable or len(background) != 1:
+            raise AssertionError("Invalid plugin input")
+        return background + np.array([[-1.0], [1.0]])
 
 
 class TestBenchmark(unittest.TestCase):
@@ -141,6 +158,48 @@ class TestBenchmark(unittest.TestCase):
             np.load(replay / "enkf/background_2.npy"),
             np.load(source / "no_da/background_2.npy"),
         )
+        copy = shutil.copytree(source, self.root / "copy")
+        shutil.copy(self.root / "source.reference.npz", self.root / "copy.reference.npz")
+        second = self.trial(
+            "relocated",
+            inputs=str(copy),
+            task="replay",
+            frame=2,
+            background_run=str(copy / "no_da"),
+        )
+        self.assertEqual(len(collect([replay, second])), 8)
+
+    def test_nonlinear_propagation_and_matching_controls(self):
+        methods = {
+            "no_da": {"_target_": "methods.NoDA"},
+            "point": {"_target_": "methods.NoDA", "point": True},
+            "mean": {"_target_": "test_benchmark.Draws", "propagation": "mean"},
+            "members": {"_target_": "test_benchmark.Draws", "propagation": "members"},
+        }
+        with patch.object(Scalar, "forecast", lambda self, x, t: x**2):
+            folder = self.trial("nonlinear", method=methods)
+
+        def state(name):
+            return np.load(folder / (name + ".npy"))
+
+        self.assertAlmostEqual(state("point/free_2").item(), 4 / 9)
+        self.assertAlmostEqual(state("no_da/free_2").mean(), 2 / 3)
+        self.assertAlmostEqual(state("mean/free_2").item(), 4 / 9)
+        self.assertAlmostEqual(state("members/free_2").mean(), 4 / 9 + 1)
+        self.assertAlmostEqual(state("members/background_2").item(), 4 / 9 + 1)
+        scores = summary(collect([folder]))
+        self.assertTrue(all(s[-1] is None for s in scores if s[1] == "members"))
+        self.assertTrue(all(s[-3] == "point" for s in scores if s[1] == "mean"))
+
+    def test_wrong_sample_count(self):
+        with (
+            patch("test_benchmark.Draws.samples", 3),
+            self.assertRaisesRegex(ValueError, "shape"),
+        ):
+            self.trial(
+                "wrong",
+                method={"bad": {"_target_": "test_benchmark.Draws", "propagation": "mean"}},
+            )
 
     def test_empty_batch_and_no_free_forecast(self):
         load = Scalar.load
@@ -152,6 +211,16 @@ class TestBenchmark(unittest.TestCase):
 
         with patch.object(Scalar, "load", gap):
             root = self.trial("gap", forecast_origin=None)
+            samples = self.trial(
+                "samples",
+                method={
+                    "draws": {"_target_": "test_benchmark.Draws", "propagation": "members"}
+                },
+            )
+        np.testing.assert_array_equal(
+            np.load(samples / "draws/analysis_2.npy"), np.load(samples / "draws/free_2.npy")
+        )
+        self.assertEqual(np.load(samples / "draws/background_2.npy").shape, (1, 1))
         np.testing.assert_array_equal(
             np.load(root / "enkf/background_2.npy"), np.load(root / "enkf/analysis_2.npy")
         )

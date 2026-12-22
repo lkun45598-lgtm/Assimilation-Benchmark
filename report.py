@@ -23,6 +23,7 @@ def write_rows(path, rows):
 
 def score_method(cfg, case, times, batches, refs, folder, progress):
     rows = []
+    policy = cfg.get("policies", {}).get(folder.name, {})
     origin = cfg.frames[cfg.forecast_origin] if cfg.forecast_origin is not None else None
     for i, obs in enumerate(batches, 1):
         frame = cfg.frames[i]
@@ -40,7 +41,12 @@ def score_method(cfg, case, times, batches, refs, folder, progress):
                 rows.append(
                     dict(
                         input_id=cfg.input_id,
+                        **cfg.get("sample_info", {}),
                         method=folder.name,
+                        access=policy.get("access", "unknown"),
+                        propagation=policy.get("propagation", "unknown"),
+                        forecast_members=policy.get("forecast_members"),
+                        control=policy.get("control", False),
                         task="T3" if free else ("T1" if cfg.task == "replay" else "T2"),
                         stage=stage,
                         frame=frame,
@@ -62,7 +68,14 @@ def collect(paths, rescore=False, inputs=None, reference=None):
     comparison = None
     for root in paths:
         cfg = OmegaConf.load(root / "config.yaml")
-        key = (cfg.input_id, cfg.task, cfg.frame, cfg.background_run, cfg.forecast_origin)
+        key = (
+            cfg.input_id,
+            cfg.task,
+            cfg.frame,
+            cfg.get("background_source", cfg.background_run),
+            cfg.forecast_origin,
+            cfg.get("sample_info"),
+        )
         if comparison is not None and key != comparison:
             raise ValueError("Different inputs, replay backgrounds or forecast schedules")
         comparison = key
@@ -99,6 +112,8 @@ def collect(paths, rescore=False, inputs=None, reference=None):
 
 def summary(rows):
     groups = defaultdict(list)
+    conditions = {}
+    controls = set()
     for row in rows:
         if row["rmse"] in (None, ""):
             continue
@@ -107,17 +122,26 @@ def summary(rows):
             for k in ("run", "method", "task", "stage", "channel", "region", "lead")
         )
         groups[key].append(float(row["rmse"]))
+        conditions[key] = (
+            *key[2:],
+            row.get("access"),
+            row.get("propagation"),
+            str(row.get("forecast_members")),
+        )
+        if str(row.get("control")) == "True":
+            controls.add(key)
     means = {key: float(np.mean(values)) for key, values in groups.items()}
     # A single NoDA result may come from a separate run. Never choose among repeats.
     baselines = defaultdict(list)
     for key, value in means.items():
-        if key[1] == "no_da":
-            baselines[key[2:]].append(value)
+        if key in controls:
+            baselines[conditions[key]].append((*key[:2], value))
     result = []
     for key, value in means.items():
-        base = baselines[key[2:]]
-        gain = 100 * (1 - value / base[0]) if len(base) == 1 and base[0] else None
-        result.append((*key, len(groups[key]), value, gain))
+        base = baselines[conditions[key]]
+        run, name, denominator = base[0] if len(base) == 1 else (None, None, None)
+        gain = 100 * (1 - value / denominator) if denominator else None
+        result.append((*key, len(groups[key]), run, name, value, gain))
     return result
 
 
@@ -151,6 +175,8 @@ if __name__ == "__main__":
             "region",
             "lead",
             "frames",
+            "baseline_run",
+            "baseline_method",
             "mean_rmse",
             "improvement_pct",
         ]

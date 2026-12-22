@@ -23,6 +23,12 @@ class Spec:
     channels: tuple[str, ...]
     time_unit: str
     local_grid: LocalGrid | None = None
+    targets: tuple[str, ...] = ()
+    coordinates: tuple[tuple[float, ...], ...] = ()
+    coordinate_system: str = ""
+    boundaries: tuple[str, ...] = ()
+    units: tuple[tuple[str, str], ...] = ()
+    parameters: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,7 @@ class Observation:
     sigma: np.ndarray  # diagonal standard deviations, not variances
     positions: np.ndarray  # one row per scalar
     channels: tuple[str, ...]
+    dt: float | None = None  # since the previous scheduled opportunity
 
 
 class Algorithm(Protocol):

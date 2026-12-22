@@ -6,6 +6,9 @@ defaults:
 action: run
 dataset: null
 inputs: null
+suite: null
+split: test
+sample: null
 reference: null
 score: true
 task: cycle
