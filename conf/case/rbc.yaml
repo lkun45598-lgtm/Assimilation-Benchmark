@@ -1,0 +1,11 @@
+_target_: rbc.RBC
+truth: ${oc.env:RBC_TRUTH,data/rbc/truth.h5}
+projected: ${oc.env:RBC_REFERENCE,data/rbc/reference.h5}
+native: ${oc.env:RBC_NATIVE,data/rbc/native.h5}
+solver_python: ${oc.env:DEDALUS_PYTHON,python}
+workers: 8
+timeout: 300
+safety: 0.35
+background_times: [75, 78, 81, 84, 87, 90, 93, 96, 99, 102, 105, 108, 111, 114, 117, 120]
+station_axis: [0.125, 0.375, 0.625, 0.875]
+sigma: [0.03, 0.05, 0.05]

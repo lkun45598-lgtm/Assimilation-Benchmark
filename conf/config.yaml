@@ -1,0 +1,10 @@
+defaults:
+  - case: rbc
+  - method: [no_da, enkf, etkf]
+  - _self_
+
+frames: [0, 30, 60, 90]
+forecast_origin: 1
+obs_seed: 901
+analysis_seed: 902
+output: null
