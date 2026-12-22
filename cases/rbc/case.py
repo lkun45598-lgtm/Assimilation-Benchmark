@@ -137,7 +137,7 @@ class RBC:
                 safety=self.safety,
             )
             subprocess.run(
-                [self.solver_python, str(Path(__file__).with_name("rbc_worker.py")), str(path)],
+                [self.solver_python, str(Path(__file__).with_name("solver.py")), str(path)],
                 env=env,
                 check=True,
                 timeout=self.timeout,

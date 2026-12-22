@@ -23,7 +23,7 @@ python -m pip install -r requirements.txt
 python -m unittest -v
 ```
 
-The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, and the coordinate and sign conventions at an asymmetric RBC station.
+The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra case configuration and the coordinate and sign conventions at an asymmetric RBC station.
 
 ## Run RBC
 
@@ -105,7 +105,9 @@ Run `python run.py 'method=[no_da,mine]'`. For a learned method, pass the checkp
 
 ## Add a physical system
 
-Implement the case interface in [contracts.py](contracts.py) and add a corresponding YAML file in `conf/case/`. The case owns data loading, the observation operator, solver integration, state validation and scoring. The shared runner has no equation-specific branches. [test_benchmark.py](test_benchmark.py) contains a minimal scalar example.
+Create a package in `cases/<name>/`, implement the case interface in [contracts.py](contracts.py), then point `conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `python run.py case=<name>`.
+
+For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
 
 This version supports sequential, same-shape updates with diagonal observation errors. The plugin API passes the current batch and a forward observation function. It assumes trusted local code and does not sandbox third-party submissions. Windowed smoothers, training pipelines and parameter estimation require additional interfaces.
 

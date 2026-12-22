@@ -8,7 +8,6 @@ import numpy as np
 from contracts import Observation, Spec
 from methods import DapperUpdate
 from omegaconf import OmegaConf
-from rbc import RBC
 from run import run
 
 
@@ -93,16 +92,6 @@ class TestBenchmark(unittest.TestCase):
             np.testing.assert_allclose(a("enkf/background_2"), 0.9 * a("enkf/analysis_1"))
             self.assertEqual(a("point/analysis_1").shape, (1, 1))
             self.assertAlmostEqual(a("point/free_3").item(), 0.5 * 0.9**2)
-
-    def test_rbc_asymmetric_station(self):
-        x, z = np.mgrid[:64, :64] / 64
-        psi = np.sin(2 * np.pi * x) + 2 * np.cos(2 * np.pi * z)
-        states = np.stack([psi, x - z])[None]
-        obs = Observation(
-            0, np.zeros(3), np.ones(3), np.array([[0.375, 0.125]] * 3), ("T", "u", "w")
-        )
-        expected = [1.125, 4 * np.pi / np.sqrt(2), -2 * np.pi / np.sqrt(2)]
-        np.testing.assert_allclose(RBC.observe(states, obs)[0], expected)
 
 
 if __name__ == "__main__":
