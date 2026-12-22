@@ -1,6 +1,6 @@
 defaults:
   - case: rbc
-  - method: [no_da, enkf, etkf]
+  - method: [no_da, enkf, etkf, letkf]
   - _self_
 
 frames: [0, 30, 60, 90]

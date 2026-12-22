@@ -2,15 +2,16 @@
 
 Compare data assimilation updates under a common forecast model. Each run shares the initial ensemble and observations across methods, then lets each analysis drive its own next forecast.
 
-The first case is **two-dimensional homogeneous Rayleigh–Bénard convection (RBC)**. It uses a doubly periodic Dedalus solver and three baselines:
+The first case is **two-dimensional homogeneous Rayleigh–Bénard convection (RBC)**. It uses a doubly periodic Dedalus solver and four baselines.
 
 | Method | Update |
 | --- | --- |
 | `no_da` | Keep the forecast ensemble unchanged |
 | `enkf` | DAPPER ensemble Kalman filter with perturbed observations |
 | `etkf` | DAPPER deterministic symmetric square-root transform |
+| `letkf` | DAPPER local ensemble transform Kalman filter with a case-specific projection |
 
-The default run is an integration test. It uses 16 snapshots of one independent coarse trajectory, three observation batches and no localization or inflation. It does not establish a method ranking.
+The default run is an integration test. It uses 16 snapshots of one independent coarse trajectory and three observation batches. Only LETKF uses localization. All filters run without inflation. A single trajectory cannot establish a method ranking.
 
 ## Quick start
 
@@ -23,7 +24,7 @@ python -m pip install -r requirements.txt
 python -m unittest -v
 ```
 
-The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra case configuration and the coordinate and sign conventions at an asymmetric RBC station.
+The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius.
 
 ## Run RBC
 
@@ -35,8 +36,14 @@ export RBC_TRUTH=/path/to/truth.h5
 export RBC_REFERENCE=/path/to/reference.h5
 export RBC_NATIVE=/path/to/native.h5
 
-# All three methods, using the same initial ensemble and observations
+# All four methods, using the same initial ensemble and observations
 python run.py
+
+# Run LETKF with a 12-cell support distance
+python run.py method=letkf method.letkf.cutoff=12
+
+# Reproduce the original three-method comparison
+python run.py 'method=[no_da,enkf,etkf]'
 
 # A single method, with fewer concurrent solver workers
 python run.py method=etkf case.workers=2
@@ -61,9 +68,17 @@ The restart state contains streamfunction ψ and temperature perturbation θ. Th
 
 The default 4 × 4 station array supplies T, u and w at each location in that order. Measurement noise is independent Gaussian with standard deviations 0.03, 0.05 and 0.05 in model units. The observation generator reads the fine grid. The filter evaluates the same physical coordinates on its own grid.
 
+### LETKF on the RBC grid
+
+The runner calls the [DAPPER 1.9.0 LETKF analysis](https://github.com/nansencenter/DAPPER/blob/b238f0881e5001705bb08c15f44baad3f7f021b8/dapper/da_methods/ensemble.py#L556-L663) (`local_analyses`) at each observation time. The benchmark controls forecast integration and scoring. Each grid point groups T, u and w in one local analysis. Distances use the shortest path on the periodic grid.
+
+`method.letkf.cutoff` is the distance in grid cells where the Gaspari–Cohn weight reaches zero. The [default](conf/method/letkf.yaml) is 8 cells, half the station spacing. DAPPER uses `loc_rad = cutoff / 3.64` for this kernel and drops weights at or below 0.001. This setting was explored on the short RBC example. Choose it on separate validation data for a formal evaluation.
+
+The RBC adapter projects the velocity increments onto divergence-free Fourier modes, recovers the streamfunction increment and removes mean and Nyquist modes from both restart increments. This projection can affect cells beyond the direct observation support.
+
 ### What the run measures
 
-- **Shared first update.** All three methods start from an identical frame-30 background. Comparing their first analyses isolates one update.
+- **Shared first update.** All four methods start from an identical frame-30 background. Comparing their first analyses isolates one update.
 - **Cycling.** The solver propagates each method's own analysis to the next observation. The default updates are at frames 30, 60 and 90.
 - **Free forecast.** `forecast_origin=1` selects the analysis at `frames[1]`. The first lead is the next background before its update. The branch continues to frame 90 without assimilating the frame-60 observations.
 
@@ -108,6 +123,8 @@ Run `python run.py 'method=[no_da,mine]'`. For a learned method, pass the checkp
 Create a package in `cases/<name>/`, implement the case interface in [contracts.py](contracts.py), then point `conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `python run.py case=<name>`.
 
 For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
+
+To support LETKF, supply a `LocalGrid` in the case's `Spec`. It maps native states to co-located fields, converts field increments back to native increments and computes distances from flattened grid points to observation positions. Other methods can omit it. For a case without a local grid, select methods explicitly, e.g. `'method=[no_da,enkf,etkf]'`.
 
 This version supports sequential, same-shape updates with diagonal observation errors. The plugin API passes the current batch and a forward observation function. It assumes trusted local code and does not sandbox third-party submissions. Windowed smoothers, training pipelines and parameter estimation require additional interfaces.
 

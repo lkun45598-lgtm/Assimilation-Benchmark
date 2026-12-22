@@ -7,7 +7,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
-from contracts import Observation, Spec
+from contracts import LocalGrid, Observation, Spec
 
 
 def physical(states):
@@ -19,8 +19,36 @@ def physical(states):
     return np.stack([theta + 1 - np.arange(64) / 64, u, w], axis=1)
 
 
+def grid_distances(positions):
+    """Minimum periodic distance from each grid point to each reading, in cells."""
+    points = np.indices((64, 64)).reshape(2, -1).T
+    delta = abs(points[:, None] - positions * 64)
+    return np.linalg.norm(np.minimum(delta, 64 - delta), axis=-1)
+
+
+def native_increment(delta):
+    """Project velocity increments onto incompressible modes and recover Δψ."""
+    k = 2 * np.pi * np.fft.fftfreq(64, d=1 / 64)
+    k2 = k[:, None] ** 2 + k**2
+    k2[0, 0] = 1  # The mean is removed below.
+    theta, u, w = np.fft.fft2(delta).transpose(1, 0, 2, 3)
+    psi = 1j * (k * u - k[:, None] * w) / k2
+    modes = np.stack([psi, theta], axis=1)
+    modes[:, :, 0, 0] = 0
+    modes[:, :, 32, :] = 0
+    modes[:, :, :, 32] = 0
+    return np.fft.ifft2(modes).real
+
+
 class RBC:
-    spec = Spec(("psi", "theta"), ("x", "z"), (2, 64, 64), ("T", "u", "w"), "Tff")
+    spec = Spec(
+        ("psi", "theta"),
+        ("x", "z"),
+        (2, 64, 64),
+        ("T", "u", "w"),
+        "Tff",
+        LocalGrid(physical, native_increment, grid_distances),
+    )
 
     def __init__(
         self,

@@ -7,12 +7,22 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class LocalGrid:
+    """Co-located fields [member, channel, *space] and their native increments."""
+
+    fields: Callable[[np.ndarray], np.ndarray]
+    to_native_increment: Callable[[np.ndarray], np.ndarray]
+    distances: Callable[[np.ndarray], np.ndarray]  # [flat grid point, observation]
+
+
+@dataclass(frozen=True)
 class Spec:
     state: tuple[str, ...]
     axes: tuple[str, ...]
     shape: tuple[int, ...]
     channels: tuple[str, ...]
     time_unit: str
+    local_grid: LocalGrid | None = None
 
 
 @dataclass(frozen=True)

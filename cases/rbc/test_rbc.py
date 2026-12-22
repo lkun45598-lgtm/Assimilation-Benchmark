@@ -9,6 +9,7 @@ from hydra.utils import instantiate
 
 from cases.rbc import RBC
 from contracts import Observation
+from methods import DapperLETKF, DapperUpdate
 
 
 class TestRBC(unittest.TestCase):
@@ -19,6 +20,40 @@ class TestRBC(unittest.TestCase):
         case = instantiate(cfg.case)
         self.assertIsInstance(case, RBC)
         self.assertEqual(case.sites.shape, (16, 2))
+        self.assertIsInstance(instantiate(cfg.method.letkf), DapperLETKF)
+
+    def test_periodic_distances(self):
+        distances = RBC.spec.local_grid.distances(np.array([[0, 1 / 64]]))
+        self.assertEqual(distances.reshape(64, 64)[63, 1], 1)
+        self.assertEqual(distances.reshape(64, 64)[0, 63], 2)
+
+    def test_unlimited_letkf_recovers_global_etkf(self):
+        x, z = np.mgrid[:64, :64] * (2 * np.pi / 64)
+        rng = np.random.default_rng(11)
+        modes = np.stack([np.sin(x + z), np.cos(x - 2 * z), np.sin(z)])
+        states = rng.normal(size=(6, 2, 3)) @ modes.reshape(3, -1)
+        states[:, 0] *= 0.01
+        states = states.reshape(6, 2, 64, 64)
+        obs = Observation(
+            0,
+            np.array([0.3, -0.1, 0.2]),
+            np.array([0.1, 0.2, 0.2]),
+            np.array([[0.375, 0.125]] * 3),
+            ("T", "u", "w"),
+        )
+
+        def apply(method):
+            method.initialize(RBC.spec, 19)
+            result = method.update(states, obs, lambda x: RBC.observe(x, obs))
+            RBC.validate(result)
+            return result
+
+        original = states.copy()
+        global_result = apply(DapperUpdate("Sqrt"))
+        np.testing.assert_allclose(apply(DapperLETKF(np.inf)), global_result, atol=1e-11)
+        local = apply(DapperLETKF(8))
+        self.assertFalse(np.allclose(local, global_result))
+        np.testing.assert_array_equal(states, original)
 
     def test_asymmetric_station(self):
         x, z = np.mgrid[:64, :64] / 64

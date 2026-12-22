@@ -1,0 +1,3 @@
+letkf:
+  _target_: methods.DapperLETKF
+  cutoff: 8  # Gaspari-Cohn support distance in case grid units
