@@ -56,7 +56,8 @@ def save_config(cfg, output):
     tmp.replace(output / "config.yaml")
 
 
-def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
+def initialize_method(cfg, name, case, first):
+    """Build a method and resolve its input, output and propagation policy."""
     method = instantiate(cfg.method[name])
     method.initialize(case.spec, cfg.analysis_seed)
     point = getattr(method, "point", False)
@@ -73,7 +74,7 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
         and (propagation == "mean" or samples == 1)
     ):
         raise ValueError("Cannot reconstruct an ensemble from one propagated state")
-    cfg.policies[name] = dict(
+    return method, dict(
         access="mean" if point else "ensemble",
         samples=samples,
         propagation=propagation if cfg.task == "cycle" else "none",
@@ -85,6 +86,21 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
         control=type(method) is NoDA,
         provenance=getattr(method, "provenance", {}),
     )
+
+
+def update(method, case, view, obs, samples):
+    """Give the plugin a read-only working copy and check the native result."""
+    view.setflags(write=False)
+    analysis = method.update(view, obs, lambda x: case.observe(x, obs))
+    check(case, analysis, (samples or len(view), *case.spec.shape))
+    return analysis
+
+
+def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
+    method, policy = initialize_method(cfg, name, case, first)
+    point = policy["access"] == "mean"
+    propagation = policy["propagation"]
+    cfg.policies[name] = policy
     # Preserve the method's comparison policy if the cycle stops between updates.
     save_config(cfg, folder.parent)
     forecast = first.mean(0, keepdims=True) if point else first
@@ -116,10 +132,7 @@ def run_method(cfg, name, case, times, batches, first, folder, costs, progress):
         tick = time.perf_counter()
         seed = getattr(method, "next_seed", None)
         if obs.values.size:
-            view = background.copy()
-            view.setflags(write=False)
-            analysis = method.update(view, obs, lambda x, batch=obs: case.observe(x, batch))
-            check(case, analysis, (samples or len(background), *case.spec.shape))
+            analysis = update(method, case, background.copy(), obs, policy["samples"])
         else:
             # No new draw or artificial collapse of a propagated ensemble in a gap.
             analysis = forecast.copy()

@@ -1,0 +1,31 @@
+name: CPU checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      HIP_VISIBLE_DEVICES: ""
+      NVIDIA_VISIBLE_DEVICES: none
+      MPLBACKEND: Agg
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Run unit and integration tests
+        run: python -m unittest -v
+      - name: Check all bundled methods on analytic observations
+        run: python check.py 'method=[no_da,enkf,etkf,letkf,no_da_point,ai_point,ai_ensemble,ai_samples]'

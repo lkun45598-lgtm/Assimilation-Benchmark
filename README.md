@@ -26,6 +26,43 @@ python -m unittest -v
 
 The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius. They also cover independent runs, offline scoring, replay, missing observations, temperature-only masks and failure reporting.
 
+### Check a plugin
+
+Run [check.py](check.py) before starting a long experiment. It uses the same Hydra method configuration, initialization and update checks as [run.py](run.py). Choose one input mode.
+
+```bash
+# Public analytic sample. No archives or Dedalus required.
+python check.py method=etkf
+python check.py 'method=[ai_point,ai_ensemble,ai_samples]'
+
+# One prepared sample. Its experiment.yaml selects the case.
+python check.py inputs=inputs/rbc01 method=letkf
+
+# Check only the update when the reference and solver are unavailable.
+python check.py inputs=inputs/rbc01 method=ai_samples task=replay score=false
+
+# Exercise a source case, including load and integration. Requires the RBC setup below.
+python check.py case=rbc 'frames=[0,1,2]' method=no_da
+```
+
+For a new method, add its [configuration](conf/method/) and replace `etkf` with its name. For a new physical system, start with `case=<name> method=no_da` or give a prepared sample directory. Without `inputs=`, specifying a case, case settings or frames requests real input preparation in a temporary directory. Otherwise the checker creates the analytic sample.
+
+| Check | What it exercises |
+| --- | --- |
+| Case | Native state shape and constraints, finite predictions for each member and reading, and background RMSE when scoring is enabled |
+| Method | Read-only background, output shape and member count, finite analysis, and repeatability with the same seed |
+| Observation count | A second update on the same background using every other reading in the first batch, preserving positions, channels and noise levels |
+| Restart | When a plugin implements the two restart hooks, compare the next update or forecast after restoration with the uninterrupted result |
+| Forecast | With two or more update times and `task=cycle`, advance the first background to the next update time without assimilation |
+
+Choose a sample with a nonempty first batch. The checker prints the tested shapes, observation counts and any skipped forecast. It exits nonzero on failure. Seed and restart comparisons require exact equality in the current environment. A pass establishes compatibility on that sample. Use a full cycle to assess numerical stability and skill.
+
+### Automated tests and continuous integration
+
+Run `python -m unittest -v` locally to test the framework, including failure cases such as a method overwriting its background or losing state on restart. On each push and pull request, [GitHub Actions](.github/workflows/ci.yml) runs the tests and checks all eight bundled method configurations on the public analytic sample using Python 3.12 on a CPU runner. Inspect the **CPU checks** job in the Actions tab for failures.
+
+The public workflow needs no private datasets, server credentials or Dedalus installation. Run the [RBC comparison](#run-rbc) separately where the archives and solver are available.
+
 ### Try the AI interface on CPU
 
 Generate two analytic samples and score a single update (T1). This uses only the repository and the packages installed above. The generator writes a new directory, so choose a fresh path on subsequent runs.

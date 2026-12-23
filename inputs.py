@@ -223,13 +223,13 @@ def timed_batch(obs, times, frames, i):
     return replace(obs, dt=float(times[frames[i]] - times[frames[i - 1]]))
 
 
-def read_inputs(folder, meta):
+def read_inputs(folder, meta, *, limit=None):
     times = np.load(folder / "clock.npy")
     frames = meta.frames
     if len(times) != frames[-1] + 1 or not np.all(np.diff(times) > 0):
         raise ValueError("Incomplete or unordered forecast clock")
     batches = []
-    for i, frame in enumerate(frames[1:], 1):
+    for i, frame in enumerate(frames[1:][:limit], 1):
         with np.load(folder / f"obs_{i}.npz") as z:
             obs = Observation(
                 float(z["time"]),
