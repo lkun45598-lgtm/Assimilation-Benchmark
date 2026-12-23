@@ -1,0 +1,2 @@
+no_da:
+  _target_: assimilation_benchmark.methods.NoDA

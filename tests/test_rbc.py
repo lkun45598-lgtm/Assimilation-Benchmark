@@ -1,22 +1,19 @@
 """RBC configuration and station conventions, independent of the solver environment."""
 
 import unittest
-from pathlib import Path
 
 import numpy as np
-from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from cases.rbc import RBC
-from contracts import Observation
-from methods import DapperLETKF, DapperUpdate
+from assimilation_benchmark.cases.rbc import RBC
+from assimilation_benchmark.config import compose_config
+from assimilation_benchmark.contracts import Observation
+from assimilation_benchmark.methods import DapperLETKF, DapperUpdate
 
 
 class TestRBC(unittest.TestCase):
     def test_case_config(self):
-        config_dir = Path(__file__).resolve().parents[2] / "conf"
-        with initialize_config_dir(config_dir=str(config_dir), version_base="1.3"):
-            cfg = compose(config_name="config", overrides=["case=rbc"])
+        cfg = compose_config(["case=rbc"])
         case = instantiate(cfg.case)
         self.assertIsInstance(case, RBC)
         self.assertEqual(case.sites.shape, (16, 2))
@@ -28,9 +25,7 @@ class TestRBC(unittest.TestCase):
         self.assertEqual(distances.reshape(64, 64)[0, 63], 2)
 
     def test_channel_selection_and_masks(self):
-        config_dir = Path(__file__).resolve().parents[2] / "conf"
-        with initialize_config_dir(config_dir=str(config_dir), version_base="1.3"):
-            cfg = compose(config_name="config")
+        cfg = compose_config(["case=rbc"])
         full, temp = instantiate(cfg.case), instantiate(cfg.case, channels=["T"])
         rng, other = np.random.default_rng(901), np.random.default_rng(901)
         for t in (1, 2, 3):

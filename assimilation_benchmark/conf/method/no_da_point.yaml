@@ -1,0 +1,3 @@
+no_da_point:
+  _target_: assimilation_benchmark.methods.NoDA
+  point: true

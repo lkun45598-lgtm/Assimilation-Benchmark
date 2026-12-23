@@ -1,3 +1,0 @@
-etkf:
-  _target_: methods.DapperUpdate
-  variant: Sqrt

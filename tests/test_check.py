@@ -8,10 +8,10 @@ from unittest.mock import patch
 import numpy as np
 from omegaconf import OmegaConf
 
-from check import check_case, check_method, check_sample, main
-from inputs import save_sequence
-from methods import NoDA
-from test_benchmark import ClockSolver, Scalar, batch
+from assimilation_benchmark.check import check_case, check_method, check_sample, main
+from assimilation_benchmark.inputs import save_sequence
+from assimilation_benchmark.methods import NoDA
+from tests.test_benchmark import ClockSolver, Scalar, batch
 
 
 class TestCheck(unittest.TestCase):
@@ -21,7 +21,7 @@ class TestCheck(unittest.TestCase):
         self.obs = batch(1, 0)
         self.cfg = OmegaConf.create(
             dict(
-                method={"m": {"_target_": "methods.NoDA"}},
+                method={"m": {"_target_": "assimilation_benchmark.methods.NoDA"}},
                 case={},
                 task="cycle",
                 analysis_seed=9,
@@ -81,7 +81,7 @@ class TestCheck(unittest.TestCase):
             folder.mkdir()
             save_sequence(
                 folder,
-                {"_target_": "test_benchmark.ClockSolver", "second": 2},
+                {"_target_": "tests.test_benchmark.ClockSolver", "second": 2},
                 self.x,
                 [self.obs, batch(2, 1)],
                 [0.0, 1.0],

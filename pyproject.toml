@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "assimilation-benchmark"
+version = "0.1.0"
+description = "Compare data assimilation methods on shared observations and forecasts"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+dynamic = ["dependencies"]
+
+[project.scripts]
+assimilation-benchmark = "assimilation_benchmark.cli:main"
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.packages.find]
+include = ["assimilation_benchmark", "assimilation_benchmark.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+assimilation_benchmark = ["conf/*.yaml", "conf/*/*.yaml", "examples/weights.json"]

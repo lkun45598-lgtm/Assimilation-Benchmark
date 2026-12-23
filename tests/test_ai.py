@@ -8,18 +8,18 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from cases.rbc import RBC
-from contracts import Observation
-from dataset import select
-from examples.learned import StationUpdate, train
-from examples.make_demo import make_demo
-from inputs import read_inputs
-from report import collect, summary, write_rows
-from run import run_suite
-from suite_report import read_csv, report
+from assimilation_benchmark.cases.rbc import RBC
+from assimilation_benchmark.config import compose_config, load_saved
+from assimilation_benchmark.contracts import Observation
+from assimilation_benchmark.dataset import select
+from assimilation_benchmark.examples.learned import StationUpdate, train
+from assimilation_benchmark.examples.make_demo import make_demo
+from assimilation_benchmark.inputs import read_inputs
+from assimilation_benchmark.report import collect, summary, write_rows
+from assimilation_benchmark.run import run_suite
+from assimilation_benchmark.suite_report import read_csv, report
 
 
 class TestRelease(unittest.TestCase):
@@ -35,15 +35,28 @@ class TestRelease(unittest.TestCase):
     def suite(self, name, method="ai_samples"):
         folder = self.root / name
         folder.mkdir()
-        with initialize_config_dir(
-            config_dir=str(Path(__file__).resolve().parent / "conf"), version_base="1.3"
-        ):
-            cfg = compose(
-                config_name="config", overrides=[f"method=[{method}]", "split=example"]
-            )
+        cfg = compose_config([f"method=[{method}]", "split=example"])
         cfg.suite = str(self.data)
         run_suite(cfg, folder, [])
         return folder
+
+    def test_old_targets_in_prepared_inputs_and_runs(self):
+        meta = self.data / "full" / "experiment.yaml"
+        old = meta.read_text().replace("assimilation_benchmark.cases.", "cases.")
+        meta.write_text(old)
+        result = self.suite("results") / "full"
+        config = result / "config.yaml"
+        cfg = OmegaConf.load(config)
+        cfg.case._target_ = "cases.rbc.RBC"
+        cfg.method.ai_samples._target_ = "examples.learned.StationUpdate"
+        OmegaConf.save(cfg, config)
+        self.assertEqual(
+            load_saved(config).method.ai_samples._target_,
+            "assimilation_benchmark.examples.learned.StationUpdate",
+        )
+        self.assertTrue(collect([result], rescore=True))
+        self.assertEqual(meta.read_text(), old)
+        self.assertEqual(OmegaConf.load(config).case._target_, "cases.rbc.RBC")
 
     def test_cli_and_relocated_scoring(self):
         out = self.root / "results"
@@ -58,7 +71,7 @@ class TestRelease(unittest.TestCase):
                 f"output={out.as_posix()}",
                 "score=false",
             ],
-            cwd=Path(__file__).resolve().parent,
+            cwd=Path(__file__).resolve().parents[1],
             check=True,
         )
         moved = self.data.rename(self.root / "copy")
@@ -96,7 +109,9 @@ class TestRelease(unittest.TestCase):
         write_rows(self.data / "samples.csv", self.index)
         with self.assertRaisesRegex(ValueError, "cross-split trajectory_id"):
             select(self.data, "example")
-        self.index[0].update(trajectory_id="another", input_id=self.index[1]["input_id"])
+        self.index[0].update(
+            trajectory_id="another", input_id=self.index[1]["input_id"]
+        )
         write_rows(self.data / "samples.csv", self.index)
         with self.assertRaisesRegex(ValueError, "cross-split input_id"):
             select(self.data, "example")
@@ -118,7 +133,9 @@ class TestRelease(unittest.TestCase):
             obs.positions[idx],
             tuple(obs.channels[i] for i in idx),
         )
-        np.testing.assert_array_equal(RBC.observe(x, batch), RBC.observe(x, obs)[:, idx])
+        np.testing.assert_array_equal(
+            RBC.observe(x, batch), RBC.observe(x, obs)[:, idx]
+        )
         np.testing.assert_allclose(
             expected, net.update(x, batch, lambda a: RBC.observe(a, batch))
         )
@@ -152,7 +169,8 @@ class TestRelease(unittest.TestCase):
         (a / "temperature/no_da_point/timing.json").unlink()
         report([a, b], self.root / "partial", "rmse")
         self.assertIn(
-            "incomplete", {r["status"] for r in read_csv(self.root / "partial/jobs.csv")}
+            "incomplete",
+            {r["status"] for r in read_csv(self.root / "partial/jobs.csv")},
         )
         release.version = "other"
         OmegaConf.save(release, a / "dataset.yaml")

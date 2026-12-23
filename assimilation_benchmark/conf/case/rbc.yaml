@@ -1,4 +1,4 @@
-_target_: cases.rbc.RBC
+_target_: assimilation_benchmark.cases.rbc.RBC
 truth: ${oc.env:RBC_TRUTH,data/rbc/truth.h5}
 projected: ${oc.env:RBC_REFERENCE,data/rbc/reference.h5}
 native: ${oc.env:RBC_NATIVE,data/rbc/native.h5}

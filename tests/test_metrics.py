@@ -4,8 +4,8 @@ import unittest
 
 import numpy as np
 
-from metrics import field_scores, improvement
-from suite_report import compare, coverage
+from assimilation_benchmark.metrics import field_scores, improvement
+from assimilation_benchmark.suite_report import compare, coverage
 
 
 class FieldTests(unittest.TestCase):

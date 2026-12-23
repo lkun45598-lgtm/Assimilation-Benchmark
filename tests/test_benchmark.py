@@ -10,12 +10,16 @@ from unittest.mock import patch
 import numpy as np
 from omegaconf import OmegaConf
 
-from contracts import Observation, Spec
-from inputs import read_solver_state, save_sequence, save_solver_state
-from methods import DapperUpdate
-from report import collect, summary, write_rows
-from run import resume, run, run_suite
-from suite_report import read_suites
+from assimilation_benchmark.contracts import Observation, Spec
+from assimilation_benchmark.inputs import (
+    read_solver_state,
+    save_sequence,
+    save_solver_state,
+)
+from assimilation_benchmark.methods import DapperUpdate
+from assimilation_benchmark.report import collect, summary, write_rows
+from assimilation_benchmark.run import resume, run, run_suite
+from assimilation_benchmark.suite_report import read_suites
 
 
 def batch(t, value):
@@ -114,10 +118,13 @@ class TestBenchmark(unittest.TestCase):
             forecast_origin=1,
             obs_seed=17,
             analysis_seed=19,
-            case={"_target_": "test_benchmark.Scalar", "second": 2},
+            case={"_target_": "tests.test_benchmark.Scalar", "second": 2},
             method={
-                "no_da": {"_target_": "methods.NoDA"},
-                "enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"},
+                "no_da": {"_target_": "assimilation_benchmark.methods.NoDA"},
+                "enkf": {
+                    "_target_": "assimilation_benchmark.methods.DapperUpdate",
+                    "variant": "PertObs",
+                },
             },
         )
         folder = self.root / name
@@ -127,13 +134,20 @@ class TestBenchmark(unittest.TestCase):
 
     def test_prepared_independent_run_and_rescore(self):
         data = self.trial("data", action="prepare")
-        with patch.object(Scalar, "load", side_effect=AssertionError("No archive reads")):
+        with patch.object(
+            Scalar, "load", side_effect=AssertionError("No archive reads")
+        ):
             group = self.trial("group", inputs=str(data))
             single = self.trial(
                 "single",
                 inputs=str(data),
                 score=False,
-                method={"enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"}},
+                method={
+                    "enkf": {
+                        "_target_": "assimilation_benchmark.methods.DapperUpdate",
+                        "variant": "PertObs",
+                    }
+                },
             )
         self.assertFalse((single / "metrics.csv").exists())
         with self.assertRaisesRegex(ValueError, "--rescore"):
@@ -144,7 +158,8 @@ class TestBenchmark(unittest.TestCase):
             )
         collect([single], rescore=True)
         self.assertEqual(
-            (group / "enkf/metrics.csv").read_bytes(), (single / "metrics.csv").read_bytes()
+            (group / "enkf/metrics.csv").read_bytes(),
+            (single / "metrics.csv").read_bytes(),
         )
         self.assertEqual(len(collect([group, single])), 24)
         other = self.trial("other", obs_seed=18)
@@ -154,8 +169,11 @@ class TestBenchmark(unittest.TestCase):
             collect([single], rescore=True, reference=self.root / "other.reference.npz")
 
     def test_isolated_solver_across_methods_and_free_branch(self):
-        case = {"_target_": "test_benchmark.ClockSolver", "second": 2}
-        methods = {name: {"_target_": "methods.NoDA"} for name in ("a", "b")}
+        case = {"_target_": "tests.test_benchmark.ClockSolver", "second": 2}
+        methods = {
+            name: {"_target_": "assimilation_benchmark.methods.NoDA"}
+            for name in ("a", "b")
+        }
         prepared = self.trial("shared", case=case, action="prepare")
         direct = self.trial("ab", case=case, method=methods)
         reused = self.trial(
@@ -185,7 +203,7 @@ class TestBenchmark(unittest.TestCase):
         (source / "factor").write_text("2")
         save_sequence(
             source,
-            {"_target_": "test_benchmark.PackagedSolver"},
+            {"_target_": "tests.test_benchmark.PackagedSolver"},
             np.ones((2, 1)),
             [batch(0, 1), batch(3, 2), batch(8, 3)],
             [1.0, 2.0, 3.0],
@@ -201,14 +219,16 @@ class TestBenchmark(unittest.TestCase):
         ref.rename(target / ref.name)
         np.testing.assert_array_equal(np.load(moved / "clock.npy"), [-2, 0, 3, 8])
         out = self.trial(
-            "case", inputs=str(moved), method={"no_da": {"_target_": "methods.NoDA"}}
+            "case",
+            inputs=str(moved),
+            method={"no_da": {"_target_": "assimilation_benchmark.methods.NoDA"}},
         )
         np.testing.assert_array_equal(
             np.load(out / "no_da/analysis_3.npy"), np.full((2, 1), 17.0)
         )
 
     def test_resume_restores_solver_rng_and_completed_methods(self):
-        case = {"_target_": "test_benchmark.ClockSolver", "second": 2}
+        case = {"_target_": "tests.test_benchmark.ClockSolver", "second": 2}
         inputs = str(self.trial("shared", case=case, action="prepare"))
         full = self.trial("full", inputs=inputs)
         original = DapperUpdate.update
@@ -230,7 +250,9 @@ class TestBenchmark(unittest.TestCase):
         resume(folder)
         self.assertEqual(stamps, [p.stat().st_mtime_ns for p in paths])
         for p in full.glob("*/*.npy"):
-            np.testing.assert_array_equal(np.load(p), np.load(folder / p.relative_to(full)))
+            np.testing.assert_array_equal(
+                np.load(p), np.load(folder / p.relative_to(full))
+            )
         self.assertEqual(
             (full / "metrics.csv").read_bytes(), (folder / "metrics.csv").read_bytes()
         )
@@ -250,7 +272,10 @@ class TestBenchmark(unittest.TestCase):
         for row in forecasts:
             self.assertAlmostEqual(row[-1], 100 * (1 - row[-2]))
         self.assertTrue(
-            all(s[-1] is None for s in summary([r for r in rows if r["method"] == "enkf"]))
+            all(
+                s[-1] is None
+                for s in summary([r for r in rows if r["method"] == "enkf"])
+            )
         )
 
     def test_interrupted_cycle_prefix_is_read_only(self):
@@ -307,7 +332,9 @@ class TestBenchmark(unittest.TestCase):
             np.load(source / "no_da/background_2.npy"),
         )
         copy = shutil.copytree(source, self.root / "copy")
-        shutil.copy(self.root / "source.reference.npz", self.root / "copy.reference.npz")
+        shutil.copy(
+            self.root / "source.reference.npz", self.root / "copy.reference.npz"
+        )
         second = self.trial(
             "relocated",
             inputs=str(copy),
@@ -362,10 +389,13 @@ class TestBenchmark(unittest.TestCase):
 
     def test_nonlinear_propagation_and_matching_controls(self):
         methods = {
-            "no_da": {"_target_": "methods.NoDA"},
-            "point": {"_target_": "methods.NoDA", "point": True},
-            "mean": {"_target_": "test_benchmark.Draws", "propagation": "mean"},
-            "members": {"_target_": "test_benchmark.Draws", "propagation": "members"},
+            "no_da": {"_target_": "assimilation_benchmark.methods.NoDA"},
+            "point": {"_target_": "assimilation_benchmark.methods.NoDA", "point": True},
+            "mean": {"_target_": "tests.test_benchmark.Draws", "propagation": "mean"},
+            "members": {
+                "_target_": "tests.test_benchmark.Draws",
+                "propagation": "members",
+            },
         }
         with patch.object(Scalar, "forecast", lambda self, x, t: x**2):
             folder = self.trial("nonlinear", method=methods)
@@ -384,12 +414,17 @@ class TestBenchmark(unittest.TestCase):
 
     def test_wrong_sample_count(self):
         with (
-            patch("test_benchmark.Draws.samples", 3),
+            patch("tests.test_benchmark.Draws.samples", 3),
             self.assertRaisesRegex(ValueError, "shape"),
         ):
             self.trial(
                 "wrong",
-                method={"bad": {"_target_": "test_benchmark.Draws", "propagation": "mean"}},
+                method={
+                    "bad": {
+                        "_target_": "tests.test_benchmark.Draws",
+                        "propagation": "mean",
+                    }
+                },
             )
 
     def test_empty_batch_and_no_free_forecast(self):
@@ -405,15 +440,20 @@ class TestBenchmark(unittest.TestCase):
             samples = self.trial(
                 "samples",
                 method={
-                    "draws": {"_target_": "test_benchmark.Draws", "propagation": "members"}
+                    "draws": {
+                        "_target_": "tests.test_benchmark.Draws",
+                        "propagation": "members",
+                    }
                 },
             )
         np.testing.assert_array_equal(
-            np.load(samples / "draws/analysis_2.npy"), np.load(samples / "draws/free_2.npy")
+            np.load(samples / "draws/analysis_2.npy"),
+            np.load(samples / "draws/free_2.npy"),
         )
         self.assertEqual(np.load(samples / "draws/background_2.npy").shape, (1, 1))
         np.testing.assert_array_equal(
-            np.load(root / "enkf/background_2.npy"), np.load(root / "enkf/analysis_2.npy")
+            np.load(root / "enkf/background_2.npy"),
+            np.load(root / "enkf/analysis_2.npy"),
         )
         self.assertFalse(list(root.glob("*/free_*.npy")))
 
@@ -428,8 +468,11 @@ class TestBenchmark(unittest.TestCase):
 
     def test_failure_does_not_skip_later_method_or_swallow_interrupt(self):
         methods = {
-            "bad": {"_target_": "methods.DapperLETKF", "cutoff": 0},
-            "next": {"_target_": "methods.NoDA"},
+            "bad": {
+                "_target_": "assimilation_benchmark.methods.DapperLETKF",
+                "cutoff": 0,
+            },
+            "next": {"_target_": "assimilation_benchmark.methods.NoDA"},
         }
         with self.assertRaisesRegex(RuntimeError, "bad"):
             self.trial("failed_first", method=methods)
@@ -439,7 +482,10 @@ class TestBenchmark(unittest.TestCase):
             json.loads((root / "bad/failure.json").read_text())["stage"], "initialize"
         )
         with (
-            patch("methods.NoDA.update", side_effect=KeyboardInterrupt),
+            patch(
+                "assimilation_benchmark.methods.NoDA.update",
+                side_effect=KeyboardInterrupt,
+            ),
             self.assertRaises(KeyboardInterrupt),
         ):
             self.trial("cancel")
@@ -457,11 +503,14 @@ class TestBenchmark(unittest.TestCase):
         def trial(name, y):
             folder = self.trial(
                 name,
-                case={"_target_": "test_benchmark.Scalar", "second": y},
+                case={"_target_": "tests.test_benchmark.Scalar", "second": y},
                 method={
-                    "no_da": {"_target_": "methods.NoDA"},
-                    "enkf": {"_target_": "methods.DapperUpdate", "variant": "PertObs"},
-                    "point": {"_target_": "test_benchmark.PointExample"},
+                    "no_da": {"_target_": "assimilation_benchmark.methods.NoDA"},
+                    "enkf": {
+                        "_target_": "assimilation_benchmark.methods.DapperUpdate",
+                        "variant": "PertObs",
+                    },
+                    "point": {"_target_": "tests.test_benchmark.PointExample"},
                 },
             )
             return lambda path: np.load(folder / (path + ".npy"))

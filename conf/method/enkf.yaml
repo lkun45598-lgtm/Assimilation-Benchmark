@@ -1,3 +1,0 @@
-enkf:
-  _target_: methods.DapperUpdate
-  variant: PertObs

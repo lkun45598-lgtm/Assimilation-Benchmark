@@ -24,8 +24,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install .
       - name: Run unit and integration tests
         run: python -m unittest -v
       - name: Check all bundled methods on analytic observations
-        run: python check.py 'method=[no_da,enkf,etkf,letkf,no_da_point,ai_point,ai_ensemble,ai_samples]'
+        working-directory: ${{ runner.temp }}
+        run: assimilation-benchmark check 'method=[no_da,enkf,etkf,letkf,no_da_point,ai_point,ai_ensemble,ai_samples]'

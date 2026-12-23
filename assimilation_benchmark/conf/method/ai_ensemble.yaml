@@ -1,0 +1,3 @@
+ai_ensemble:
+  _target_: assimilation_benchmark.examples.learned.StationUpdate
+  point: false

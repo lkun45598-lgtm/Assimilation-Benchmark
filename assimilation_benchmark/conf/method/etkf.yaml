@@ -1,0 +1,3 @@
+etkf:
+  _target_: assimilation_benchmark.methods.DapperUpdate
+  variant: Sqrt

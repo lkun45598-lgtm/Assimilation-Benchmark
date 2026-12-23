@@ -10,8 +10,8 @@ import numpy as np
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
-import checkpoint
-from contracts import Observation
+from assimilation_benchmark import checkpoint
+from assimilation_benchmark.contracts import Observation
 
 
 def check(case, state, shape):

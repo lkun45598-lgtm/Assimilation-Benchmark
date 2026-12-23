@@ -1,3 +1,0 @@
-ai_point:
-  _target_: examples.learned.StationUpdate
-  point: true

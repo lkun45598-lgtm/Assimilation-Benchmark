@@ -15,37 +15,69 @@ The default run is an integration test. It uses 16 snapshots of one independent 
 
 ## Quick start
 
-Use Python 3.12 for the benchmark. Run these commands from the repository root on Linux.
+Use Python 3.12 on Linux. Start in the cloned repository.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m unittest -v
+python -m pip install .
+assimilation-benchmark --help
+assimilation-benchmark check method=etkf
 ```
+
+The installed command works from any directory. Relative input and output paths resolve from the working directory. Use `python -m assimilation_benchmark` in place of `assimilation-benchmark` to select a specific interpreter. For development, install with `python -m pip install -e .` and run `python -m unittest -v` from the checkout.
+
+| Command | Input | Output |
+| --- | --- | --- |
+| `demo` | New directory | Two analytic samples, references and an index |
+| `check` | Method and optional case or sample | Interface checks and exit status |
+| `run` | Hydra overrides for one case, sample or suite | Prepared inputs or independent method results |
+| `report` | One or more sample runs | CSV on stdout, with optional offline scoring |
+| `suite-report` | Suite runs and a new output directory | Coverage, paired comparisons and summaries |
+
+### Repository layout
+
+```text
+assimilation_benchmark/
+  cli.py, config.py            Command dispatch and Hydra configuration
+  conf/                        Case and method defaults
+  contracts.py                 Case, observation and method interfaces
+  cases/rbc/                   RBC adapter and separate Dedalus worker
+  methods.py, examples/        Baselines, example AI adapter, weights and demo
+  dataset.py, inputs.py        Sample selection and shared inputs
+  check.py, run.py             Plugin checks and experiment loop
+  checkpoint.py                Local restart state
+  metrics.py, report.py        Field metrics and single-sample reports
+  suite_report.py              Coverage and comparisons across samples
+tests/                         CPU tests
+pyproject.toml                 Package definition and command entry point
+requirements.txt               Runtime dependencies read by the build
+```
+
+The checkout still accepts `python run.py`, `python check.py`, `python report.py`, `python suite_report.py` and `python -m examples.make_demo`. New plugins should use qualified imports such as `from assimilation_benchmark.contracts import Observation`. The loader translates the previous built-in Hydra targets in saved inputs and run configurations in memory. External plugin classes must remain importable under their recorded names.
 
 The tests run without the RBC archives or Dedalus. They check a scalar Gaussian posterior, reproducible EnKF updates, separation of cycling and free forecasts, a point-estimate adapter, the Hydra configuration, RBC station conventions, periodic distances and agreement between LETKF and global ETKF at infinite localization radius. They also cover independent runs, offline scoring, replay, missing observations, temperature-only masks and failure reporting.
 
 ### Check a plugin
 
-Run [check.py](check.py) before starting a long experiment. It uses the same Hydra method configuration, initialization and update checks as [run.py](run.py). Choose one input mode.
+Run [check.py](assimilation_benchmark/check.py) before starting a long experiment. It uses the same Hydra method configuration, initialization and update checks as [run.py](assimilation_benchmark/run.py). Choose one input mode.
 
 ```bash
 # Public analytic sample. No archives or Dedalus required.
-python check.py method=etkf
-python check.py 'method=[ai_point,ai_ensemble,ai_samples]'
+assimilation-benchmark check method=etkf
+assimilation-benchmark check 'method=[ai_point,ai_ensemble,ai_samples]'
 
 # One prepared sample. Its experiment.yaml selects the case.
-python check.py inputs=inputs/rbc01 method=letkf
+assimilation-benchmark check inputs=inputs/rbc01 method=letkf
 
 # Check only the update when the reference and solver are unavailable.
-python check.py inputs=inputs/rbc01 method=ai_samples task=replay score=false
+assimilation-benchmark check inputs=inputs/rbc01 method=ai_samples task=replay score=false
 
 # Exercise a source case, including load and integration. Requires the RBC setup below.
-python check.py case=rbc 'frames=[0,1,2]' method=no_da
+assimilation-benchmark check case=rbc 'frames=[0,1,2]' method=no_da
 ```
 
-For a new method, add its [configuration](conf/method/) and replace `etkf` with its name. For a new physical system, start with `case=<name> method=no_da` or give a prepared sample directory. Without `inputs=`, specifying a case, case settings or frames requests real input preparation in a temporary directory. Otherwise the checker creates the analytic sample.
+For a new method, add its [configuration](assimilation_benchmark/conf/method/) and replace `etkf` with its name. For a new physical system, start with `case=<name> method=no_da` or give a prepared sample directory. Without `inputs=`, specifying a case, case settings or frames requests real input preparation in a temporary directory. Otherwise the checker creates the analytic sample.
 
 | Check | What it exercises |
 | --- | --- |
@@ -59,7 +91,7 @@ Choose a sample with a nonempty first batch. The checker prints the tested shape
 
 ### Automated tests and continuous integration
 
-Run `python -m unittest -v` locally to test the framework, including failure cases such as a method overwriting its background or losing state on restart. On each push and pull request, [GitHub Actions](.github/workflows/ci.yml) runs the tests and checks all eight bundled method configurations on the public analytic sample using Python 3.12 on a CPU runner. Inspect the **CPU checks** job in the Actions tab for failures.
+Run `python -m unittest -v` locally to test the framework, including failure cases such as a method overwriting its background or losing state on restart. On each push and pull request, [GitHub Actions](.github/workflows/ci.yml) installs the package, runs the tests and checks all eight bundled method configurations from outside the checkout on the public analytic sample using Python 3.12 on a CPU runner. Inspect the **CPU checks** job in the Actions tab for failures.
 
 The public workflow needs no private datasets, server credentials or Dedalus installation. Run the [RBC comparison](#run-rbc) separately where the archives and solver are available.
 
@@ -68,10 +100,10 @@ The public workflow needs no private datasets, server credentials or Dedalus ins
 Generate two analytic samples and score a single update (T1). This uses only the repository and the packages installed above. The generator writes a new directory, so choose a fresh path on subsequent runs.
 
 ```bash
-python -m examples.make_demo data/demo
-python run.py suite=data/demo split=example \
+assimilation-benchmark demo data/demo
+assimilation-benchmark run suite=data/demo split=example \
   'method=[no_da,no_da_point,ai_point,ai_ensemble,ai_samples]' output=runs/demo
-python report.py runs/demo/full > runs/demo/full.csv
+assimilation-benchmark report runs/demo/full > runs/demo/full.csv
 ```
 
 Check the `analysis` rows for channel `T`, region `all` and task `T1`. The table gives expected RMSE with the default seeds, rounded to nine decimal places. Use an absolute tolerance of 1e-8.
@@ -80,9 +112,9 @@ Check the `analysis` rows for channel `T`, region `all` and task `T1`. The table
 | --- | ---: | ---: | ---: | ---: |
 | `full` | 0.000847050 | 0.001246042 | 0.001325018 | 0.001285395 |
 
-The other sample, `temperature`, measures only T and still scores T, u and w. The [generator](examples/make_demo.py) constructs periodic fields analytically and uses a prescribed background. These examples test the data path without integrating the equations. They are unsuitable for ranking methods.
+The other sample, `temperature`, measures only T and still scores T, u and w. The [generator](assimilation_benchmark/examples/make_demo.py) constructs periodic fields analytically and uses a prescribed background. These examples test the data path without integrating the equations. They are unsuitable for ranking methods.
 
-[StationUpdate](examples/learned.py) is one small NumPy model with three configurations. It fits a linear readout on three fixed tanh features of the normalized innovation, using synthetic Laplace background errors and Gaussian sensor noise. Run `python -m examples.learned` to reproduce the [weights](examples/weights.json). The sampler adds Gaussian residuals using the fitted residual scale. Its draws exercise the sample interface and have no claim to posterior calibration. The adapter requires grid-aligned observations and averages repeated corrections at a cell in physical units.
+[StationUpdate](assimilation_benchmark/examples/learned.py) is one small NumPy model with three configurations. It fits a linear readout on three fixed tanh features of the normalized innovation, using synthetic Laplace background errors and Gaussian sensor noise. Run `python -m assimilation_benchmark.examples.learned` to reproduce the [weights](assimilation_benchmark/examples/weights.json). The sampler adds Gaussian residuals using the fitted residual scale. Its draws exercise the sample interface and have no claim to posterior calibration. The adapter requires grid-aligned observations and averages repeated corrections at a cell in physical units.
 
 ## Run RBC
 
@@ -97,39 +129,39 @@ export RBC_REFERENCE=/path/to/reference.h5
 export RBC_NATIVE=/path/to/native.h5
 
 # All four methods, using the same initial ensemble and observations
-python run.py
+assimilation-benchmark run
 
 # Run LETKF with a 12-cell support distance
-python run.py method=letkf method.letkf.cutoff=12
+assimilation-benchmark run method=letkf method.letkf.cutoff=12
 
 # Reproduce the original three-method comparison
-python run.py 'method=[no_da,enkf,etkf]'
+assimilation-benchmark run 'method=[no_da,enkf,etkf]'
 
 # A single method, with fewer concurrent solver workers
-python run.py method=etkf case.workers=2
+assimilation-benchmark run method=etkf case.workers=2
 
 # Compare two methods and choose a new output directory
-python run.py 'method=[enkf,etkf]' 'frames=[0,30,60,90]' output=runs/comparison
+assimilation-benchmark run 'method=[enkf,etkf]' 'frames=[0,30,60,90]' output=runs/comparison
 ```
 
-The runner uses Hydra's composition API. Defaults live in [conf/config.yaml](conf/config.yaml) and [conf/case/rbc.yaml](conf/case/rbc.yaml). A run creates a new directory under `runs/`. An explicit output directory must not already exist.
+The runner uses Hydra's composition API. Defaults live in [conf/config.yaml](assimilation_benchmark/conf/config.yaml) and [conf/case/rbc.yaml](assimilation_benchmark/conf/case/rbc.yaml). A run creates a new directory under `runs/`. An explicit output directory must not already exist.
 
 ## Prepare once and compare independent runs
 
 Use the same prepared directory for every method in a comparison. Each preparation gets a distinct input ID, even when the seeds match. Set the four environment variables above for the initial preparation. The optional `dataset` label identifies your source trajectory or data release.
 
 ```bash
-python run.py action=prepare dataset=rbc_v1 output=inputs/rbc01
+assimilation-benchmark run action=prepare dataset=rbc_v1 output=inputs/rbc01
 
 # These runs can happen on different days. Only the solver environment is needed for forecasting.
-python run.py inputs=inputs/rbc01 method=no_da output=runs/base
-python run.py inputs=inputs/rbc01 method=letkf output=runs/local
+assimilation-benchmark run inputs=inputs/rbc01 method=no_da output=runs/base
+assimilation-benchmark run inputs=inputs/rbc01 method=letkf output=runs/local
 
 # Write the per-frame table and a separate summary. No solver runs here.
-python report.py runs/base runs/local --output results.csv > summary.csv
+assimilation-benchmark report runs/base runs/local --output results.csv > summary.csv
 
 # Or select several methods in one process.
-python run.py inputs=inputs/rbc01 'method=[no_da,enkf,etkf,letkf]' output=runs/group
+assimilation-benchmark run inputs=inputs/rbc01 'method=[no_da,enkf,etkf,letkf]' output=runs/group
 ```
 
 Preparation reads the HDF5 archives once and integrates the initial ensemble to the first observation. The following files are sufficient to start an independent run.
@@ -146,8 +178,8 @@ Preparation reads the HDF5 archives once and integrates the initial ensemble to 
 Keep the sibling **`inputs/rbc01.reference.npz`** with the evaluator. The default local workflow reads it to score results. For a participant without the reference, distribute only the prepared directory and use `score=false`. Transfer the resulting run directory back for evaluation. The evaluator can supply relocated inputs and the matching reference.
 
 ```bash
-python run.py inputs=inputs/rbc01 method=etkf score=false output=runs/submission
-python report.py runs/submission --rescore --inputs inputs/rbc01 \
+assimilation-benchmark run inputs=inputs/rbc01 method=etkf score=false output=runs/submission
+assimilation-benchmark report runs/submission --rescore --inputs inputs/rbc01 \
   --reference inputs/rbc01.reference.npz > submission.csv
 ```
 
@@ -160,9 +192,9 @@ Treat prepared files as immutable. To change the observation set, time grid, mod
 Enable checkpoints at launch. To continue after the process has stopped, give only the existing run directory. The saved configuration fixes the input ID, method parameters, seeds and schedule.
 
 ```bash
-python run.py inputs=inputs/rbc01 method=enkf checkpoint=true output=runs/long
+assimilation-benchmark run inputs=inputs/rbc01 method=enkf checkpoint=true output=runs/long
 # After an interruption
-python run.py resume=runs/long
+assimilation-benchmark run resume=runs/long
 ```
 
 Each method keeps one local `checkpoint.pkl` plus an append-only timing log. Each committed update has a saved analysis and matching restart state. Resume skips completed methods and committed updates, and starts the next forecast from the saved analysis. If interruption occurs during a free forecast or scoring, that phase can run again. For an indexed release, resume the interrupted sample directory. Keep the original inputs and model files in place. Use a single writer and load only your own trusted checkpoints. Checkpoints use Python pickle and are private run artifacts.
@@ -174,8 +206,8 @@ Checkpointing is off by default. An older run without restart state can still be
 RMSE is the default. Use `--metric crps` to summarize ensemble scores. Each score needs a matching NoDA control on exactly the same frame IDs for a percentage improvement. Missing scores are skipped, duplicate scores for one frame are rejected, and unmatched comparisons retain their absolute scores.
 
 ```bash
-python report.py runs/base runs/local --metric crps
-python report.py runs/base runs/local --through 60 --output through60.csv
+assimilation-benchmark report runs/base runs/local --metric crps
+assimilation-benchmark report runs/base runs/local --through 60 --output through60.csv
 ```
 
 Use `--through` for an interrupted cycle or an early comparison. It recomputes T2 scores from the first update through the specified **frame ID**, inclusive. For frames `[0, 30, 60, 90]`, this example scores 30 and 60. Every requested background and analysis must exist for every selected method. The evaluator needs the reference. The command leaves run tables and completion status unchanged. Keep the output file separate and label the window when sharing the result. Without this option, incomplete methods are excluded.
@@ -194,16 +226,16 @@ full,example,analytic,full,replay,,station-demo-v1-full,full,full.reference.npz
 temperature,example,analytic,temperature,replay,,station-demo-v1-temperature,temperature,temperature.reference.npz
 ```
 
-The generated demo includes this index. For a new release, use a unique directory-safe sample ID for each row. Assign all variants of one trajectory, including windows with shared history or forecast targets, to one of `example`, `train`, `validation` or `test`. The [index reader](dataset.py) rejects a trajectory ID or input ID spanning splits, even when selecting one sample. Authors must identify shared sources correctly. The reader cannot infer duplicated physics from renamed files.
+The generated demo includes this index. For a new release, use a unique directory-safe sample ID for each row. Assign all variants of one trajectory, including windows with shared history or forecast targets, to one of `example`, `train`, `validation` or `test`. The [index reader](assimilation_benchmark/dataset.py) rejects a trajectory ID or input ID spanning splits, even when selecting one sample. Authors must identify shared sources correctly. The reader cannot infer duplicated physics from renamed files.
 
 ```bash
 # Evaluate one sample in separate runs, then compare it locally.
-python run.py suite=data/demo split=example sample=full method=no_da_point output=runs/control
-python run.py suite=data/demo split=example sample=full method=ai_samples output=runs/model
-python report.py runs/control/full runs/model/full
+assimilation-benchmark run suite=data/demo split=example sample=full method=no_da_point output=runs/control
+assimilation-benchmark run suite=data/demo split=example sample=full method=ai_samples output=runs/model
+assimilation-benchmark report runs/control/full runs/model/full
 ```
 
-`split` defaults to `test`. Omit `sample` to run every row in that split. Each sample gets a fresh method instance, the configured seed and its own output directory. The suite records failures in `status.csv`, continues with the remaining samples and exits nonzero if any failed. Use `report.py` for one sample and [suite_report.py](suite_report.py) for paired comparisons across samples. Withheld references work with `score=false` and the same per-sample `--rescore` workflow as above.
+`split` defaults to `test`. Omit `sample` to run every row in that split. Each sample gets a fresh method instance, the configured seed and its own output directory. The suite records failures in `status.csv`, continues with the remaining samples and exits nonzero if any failed. Use `assimilation-benchmark report` for one sample and [suite_report.py](assimilation_benchmark/suite_report.py) for paired comparisons across samples. Withheld references work with `score=false` and the same per-sample `--rescore` workflow as above.
 
 ### Define a release
 
@@ -237,13 +269,13 @@ Document the grid geometry, units, forcing, boundary conditions, time integratio
 Run each method independently on the same sample plan. From the quick-start demo, run
 
 ```bash
-python run.py suite=data/demo split=example method=no_da_point output=runs/demo-control
-python run.py suite=data/demo split=example method=ai_samples output=runs/demo-model
-python suite_report.py runs/demo-control runs/demo-model --output runs/comparison
-python suite_report.py runs/demo --metric crps --output runs/probabilistic
+assimilation-benchmark run suite=data/demo split=example method=no_da_point output=runs/demo-control
+assimilation-benchmark run suite=data/demo split=example method=ai_samples output=runs/demo-model
+assimilation-benchmark suite-report runs/demo-control runs/demo-model --output runs/comparison
+assimilation-benchmark suite-report runs/demo --metric crps --output runs/probabilistic
 ```
 
-Each suite snapshots `dataset.yaml` and writes `plan.csv` before execution. Use a new report directory. Older suites without a plan can still use `report.py` per sample. Both commands accept `--metric rmse` (default), `nrmse`, `relative_error`, `crps` or `spread`.
+Each suite snapshots `dataset.yaml` and writes `plan.csv` before execution. Use a new report directory. Older suites without a plan can still use `assimilation-benchmark report` per sample. Both commands accept `--metric rmse` (default), `nrmse`, `relative_error`, `crps` or `spread`.
 
 | Report file | What to check |
 | --- | --- |
@@ -260,10 +292,10 @@ The report matches frame IDs, times and origins within a sample. It averages fra
 
 ```bash
 # First frame, directly from prepared inputs
-python run.py task=replay inputs=inputs/rbc01 method=etkf output=runs/first
+assimilation-benchmark run task=replay inputs=inputs/rbc01 method=etkf output=runs/first
 
 # Later frame, using the NoDA background saved above
-python run.py task=replay inputs=inputs/rbc01 frame=60 \
+assimilation-benchmark run task=replay inputs=inputs/rbc01 frame=60 \
   background_run=runs/base/no_da 'method=[etkf,letkf]' output=runs/replay60
 ```
 
@@ -278,20 +310,20 @@ full60,test,rbc01,full,replay,,rbc01-v1,full,full.reference.npz,60,cycles/full/n
 temp90,test,rbc01,temp,replay,,rbc01-temp-v1,temp,temp.reference.npz,90,cycles/temp/no_da
 ```
 
-Replace the example IDs with the prepared input IDs. Run the split with `python run.py suite=data/my_release split=test method=etkf`. Suite reports check that each replay sample uses the same frame and cycling background across runs.
+Replace the example IDs with the prepared input IDs. Run the split with `assimilation-benchmark run suite=data/my_release split=test method=etkf`. Suite reports check that each replay sample uses the same frame and cycling background across runs.
 
 For a single replay row with both columns unset, you can supply the schedule on the command line instead. Here the path is relative to the working directory.
 
 ```bash
-python run.py suite=data/my_release sample=full_replay frame=60 \
+assimilation-benchmark run suite=data/my_release sample=full_replay frame=60 \
   background_run=runs/base/no_da method=etkf output=runs/selected60
 ```
 
 ### Temperature-only observations
 
 ```bash
-python run.py action=prepare 'case.channels=[T]' output=inputs/temperature
-python run.py inputs=inputs/temperature output=runs/temperature
+assimilation-benchmark run action=prepare 'case.channels=[T]' output=inputs/temperature
+assimilation-benchmark run inputs=inputs/temperature output=runs/temperature
 ```
 
 Choose any subset of `[T,u,w]`. The station generator draws all three errors in the original order before selecting channels. With identical sites, frames and seed, the retained readings are identical. `case.channels=[]` exercises the empty-batch path. The runner skips the update and copies the forecast unchanged.
@@ -314,7 +346,7 @@ The default 4 × 4 station array supplies T, u and w at each location in that or
 
 The runner calls the [DAPPER 1.9.0 LETKF analysis](https://github.com/nansencenter/DAPPER/blob/b238f0881e5001705bb08c15f44baad3f7f021b8/dapper/da_methods/ensemble.py#L556-L663) (`local_analyses`) at each observation time. The benchmark controls forecast integration and scoring. Each grid point groups T, u and w in one local analysis. Distances use the shortest path on the periodic grid.
 
-`method.letkf.cutoff` is the distance in grid cells where the Gaspari–Cohn weight reaches zero. The [default](conf/method/letkf.yaml) is 8 cells, half the station spacing. DAPPER uses `loc_rad = cutoff / 3.64` for this kernel and drops weights at or below 0.001. This setting was explored on the short RBC example. Choose it on separate validation data for a formal evaluation.
+`method.letkf.cutoff` is the distance in grid cells where the Gaspari–Cohn weight reaches zero. The [default](assimilation_benchmark/conf/method/letkf.yaml) is 8 cells, half the station spacing. DAPPER uses `loc_rad = cutoff / 3.64` for this kernel and drops weights at or below 0.001. This setting was explored on the short RBC example. Choose it on separate validation data for a formal evaluation.
 
 The RBC adapter projects the velocity increments onto divergence-free Fourier modes, recovers the streamfunction increment and removes mean and Nyquist modes from both restart increments. This projection can affect cells beyond the direct observation support.
 
@@ -348,7 +380,7 @@ For 16 temperature-only stations on a 64² grid, T has 16 direct cells and 4,080
 
 ### Reuse the field metrics
 
-The case converts each member to physical fields on the evaluation grid and defines region masks. [field_scores](metrics.py) handles any spatial rank. Supply cell areas or volumes on nonuniform grids. Weights must be finite, nonnegative and broadcastable to a single reference field. Zero weight excludes a cell, including from the valid count. Uniform weights are the default.
+The case converts each member to physical fields on the evaluation grid and defines region masks. [field_scores](assimilation_benchmark/metrics.py) handles any spatial rank. Supply cell areas or volumes on nonuniform grids. Weights must be finite, nonnegative and broadcastable to a single reference field. Zero weight excludes a cell, including from the valid count. Uniform weights are the default.
 
 ```python
 from metrics import field_scores
@@ -370,7 +402,7 @@ yield from field_scores("height", members, reference, regions, weights=cell_area
 
 ## Add a method
 
-Implement the two hooks in [contracts.py](contracts.py). A plugin receives the current background, observations and forward observation operator. The case owns the solver. The evaluator owns the reference.
+Implement the two hooks in [contracts.py](assimilation_benchmark/contracts.py). A plugin receives the current background, observations and forward observation operator. The case owns the solver. The evaluator owns the reference.
 
 | Value | Meaning |
 | --- | --- |
@@ -386,20 +418,20 @@ The runner reads three optional attributes after initialization. `point=True` su
 
 | Config | Visible background | Analysis | Next forecast |
 | --- | --- | --- | --- |
-| [ai_point](conf/method/ai_point.yaml) | Mean | One state | One state |
-| [ai_ensemble](conf/method/ai_ensemble.yaml) | N members | N updated members | All N |
-| [ai_samples](conf/method/ai_samples.yaml) | Mean | K draws | Their mean by default |
+| [ai_point](assimilation_benchmark/conf/method/ai_point.yaml) | Mean | One state | One state |
+| [ai_ensemble](assimilation_benchmark/conf/method/ai_ensemble.yaml) | N members | N updated members | All N |
+| [ai_samples](assimilation_benchmark/conf/method/ai_samples.yaml) | Mean | K draws | Their mean by default |
 
 ```bash
 # Compare the three forms against matched controls on a prepared RBC trajectory.
-python run.py inputs=inputs/rbc01 'method=[no_da,no_da_point,ai_point,ai_ensemble,ai_samples]'
+assimilation-benchmark run inputs=inputs/rbc01 'method=[no_da,no_da_point,ai_point,ai_ensemble,ai_samples]'
 
 # Generate eight draws per update, propagate all eight and expose their mean next time.
-python run.py inputs=inputs/rbc01 method=ai_samples \
+assimilation-benchmark run inputs=inputs/rbc01 method=ai_samples \
   method.ai_samples.samples=8 method.ai_samples.propagation=members
 
 # Condition on the entire ensemble, then generate and propagate four members.
-python run.py inputs=inputs/rbc01 method=ai_samples \
+assimilation-benchmark run inputs=inputs/rbc01 method=ai_samples \
   method.ai_samples.point=false method.ai_samples.propagation=members
 ```
 
@@ -420,18 +452,26 @@ class MyUpdate:
         return background
 ```
 
-Register it in `conf/method/mine.yaml`.
+In the same working directory, create `conf/method/mine.yaml`. The next commands use this external configuration alongside the installed defaults.
 
 ```yaml
 mine:
   _target_: my_method.MyUpdate
 ```
 
-Run `python run.py suite=data/demo split=example 'method=[no_da_point,mine]'`. Keep checkpoint paths, devices, precision and sampling parameters in the method configuration. Tensor conversion, feature construction and model training belong in the adapter or external training code. For RBC, `spec.local_grid.to_native_increment` converts increments in T, u and w to corrections in ψ and θ.
+From the directory containing `my_method.py` and the generated `data/demo`, run
+
+```bash
+python -m assimilation_benchmark check "hydra.searchpath=[file://$PWD/conf]" method=mine
+python -m assimilation_benchmark run "hydra.searchpath=[file://$PWD/conf]" \
+  suite=data/demo split=example 'method=[no_da_point,mine]' output=runs/mine
+```
+
+For a bundled method, put its YAML under `assimilation_benchmark/conf/method/` and use its full Python import path. Keep checkpoint paths, devices, precision and sampling parameters in the method configuration. Tensor conversion, feature construction and model training belong in the adapter or external training code. For RBC, `spec.local_grid.to_native_increment` converts increments in T, u and w to corrections in ψ and θ.
 
 ### Stateful plugins
 
-Each method gets a fresh case. A free forecast gets its own solver, initialized from the first shared forecast lead. Keep history inside the plugin instance. Cases and methods that carry history beyond the native state implement the two optional [restart hooks](contracts.py). Save only the evolving state, such as solver clocks, recurrent memory and private random generators. Load model weights in the constructor or `initialize`.
+Each method gets a fresh case. A free forecast gets its own solver, initialized from the first shared forecast lead. Keep history inside the plugin instance. Cases and methods that carry history beyond the native state implement the two optional [restart hooks](assimilation_benchmark/contracts.py). Save only the evolving state, such as solver clocks, recurrent memory and private random generators. Load model weights in the constructor or `initialize`.
 
 ```python
 def state_dict(self):
@@ -447,7 +487,7 @@ On resume, the most recent committed checkpoint takes precedence over the initia
 
 ## Add a physical system
 
-Create a package in `cases/<name>/`, implement the case interface in [contracts.py](contracts.py), then point `conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `python run.py case=<name>`.
+For a bundled case, create a package in `assimilation_benchmark/cases/<name>/`, implement the case interface in [contracts.py](assimilation_benchmark/contracts.py), then point `assimilation_benchmark/conf/case/<name>.yaml` at the exported class with `_target_`. Select it with `assimilation-benchmark run case=<name>`.
 
 | Hook | Contract |
 | --- | --- |
@@ -457,10 +497,10 @@ Create a package in `cases/<name>/`, implement the case interface in [contracts.
 | `score(states, reference, obs)` | Yield one row per channel and region. Identify the region, count, and ensemble-mean RMSE. Include spread or CRPS when applicable. Declare `crps_estimator` on the case if reporting CRPS. |
 | `load(frames, seed)` | Only for a source case that generates inputs. Return the initial ensemble, clock, observation batches and matching reference fields. |
 
-When the source already supplies the first background, call [save_sequence](inputs.py) directly. Create the input directory and place any public solver files there first. No case YAML is required for these prepared inputs.
+When the source already supplies the first background, call [save_sequence](assimilation_benchmark/inputs.py) directly. Create the input directory and place any public solver files there first. No case YAML is required for these prepared inputs.
 
 ```python
-from inputs import save_sequence
+from assimilation_benchmark.inputs import save_sequence
 
 save_sequence(
     folder, {"_target_": "my_system.Model"}, first_background, batches, references,
@@ -471,7 +511,7 @@ save_sequence(
 
 The first update uses the supplied background without an extra integration. For a stateful external solver, also pass `solver_state=solver.state_dict()` from the instant that background was produced. The writer builds a clock from observation times, using `dt` only for the first interval. Later intervals may vary. Packaged file paths are relative to the inputs and resolved again after relocation. The reference archive remains outside the public folder.
 
-For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
+For example, [cases/rbc/case.py](assimilation_benchmark/cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](assimilation_benchmark/cases/rbc/solver.py) in the Dedalus environment. The [case tests](tests/test_rbc.py) live in `tests/`. [test_benchmark.py](tests/test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
 
 The input writer omits the values of case attributes named in `source_keys` and `runtime_keys` from the public case settings. The case must accept `None` for omitted source paths when using prepared inputs. Runtime keys take their local values from the case configuration. Each observation frame must have a matching reference field of consistent shape. Only load trusted Hydra configurations and run directories.
 

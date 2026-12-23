@@ -8,8 +8,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from contracts import LocalGrid, Observation, Spec
-from metrics import field_scores
+from assimilation_benchmark.contracts import LocalGrid, Observation, Spec
+from assimilation_benchmark.metrics import field_scores
 
 
 def physical(states):
