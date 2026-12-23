@@ -74,12 +74,20 @@ def read_suites(roots):
     jobs, scores = [], []
     reference, release = None, None
     configs = {}
+    replays = {}
     for root in roots:
         description = OmegaConf.load(root / "dataset.yaml")
         plan = read_csv(root / "plan.csv")
         # Each invocation may supply different methods, but evaluates the same samples.
+        # Old plans omit replay fields. Compare source identities, not local paths.
+        for item in plan:
+            item.setdefault("frame", "")
+            item.setdefault("background_run", "")
         samples = {
-            r["sample_id"]: {k: v for k, v in r.items() if k != "method"} for r in plan
+            r["sample_id"]: {
+                k: v for k, v in r.items() if k not in ("method", "background_run")
+            }
+            for r in plan
         }
         if reference is not None and (reference != samples or release != description):
             raise ValueError("Suite release or sample schedules differ")
@@ -110,6 +118,14 @@ def read_suites(roots):
             if not rows:
                 continue
             cfg = runs[sample]
+            if cfg.task == "replay":
+                source = cfg.get("background_source", cfg.get("background_run"))
+                identity = (cfg.frame, source)
+                if (
+                    cfg.frame != int(item["frame"] or cfg.frames[1])
+                    or replays.setdefault(sample, identity) != identity
+                ):
+                    raise ValueError(f"Replay frame or background differs for {sample}")
             settings = cfg.method[method]
             if configs.setdefault(method, settings) != settings:
                 raise ValueError(
@@ -122,6 +138,8 @@ def read_suites(roots):
             ):
                 raise ValueError(f"Run does not match plan for {sample}")
             for row in rows:
+                if cfg.task == "replay" and int(row["frame"]) != cfg.frame:
+                    raise ValueError(f"Wrong replay frame for {sample}")
                 if any(
                     row[k] != item[k]
                     for k in (*EXPERIMENT, "sample_id", "input_id", "parent_id", "method")

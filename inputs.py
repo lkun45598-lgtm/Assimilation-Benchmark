@@ -1,5 +1,6 @@
 """Prepare once. Only the evaluator needs the separate reference archive."""
 
+import json
 from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -9,6 +10,7 @@ import numpy as np
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
+import checkpoint
 from contracts import Observation
 
 
@@ -61,7 +63,17 @@ def file_options(folder, files):
 
 
 def save_sequence(
-    folder, case, first, observations, refs, *, dt, dataset, obs_seed, files=None
+    folder,
+    case,
+    first,
+    observations,
+    refs,
+    *,
+    dt,
+    dataset,
+    obs_seed,
+    files=None,
+    solver_state=None,
 ):
     """Import a sequence whose first background is already at observation time."""
     if not observations or dt <= 0:
@@ -81,7 +93,29 @@ def save_sequence(
         refs,
         first=first,
         files=files,
+        solver_state=solver_state,
     )
+
+
+def save_solver_state(folder, state):
+    """Keep prepared inputs pickle-free, including array-valued solver history."""
+    arrays = {k: v for k, v in state.items() if isinstance(v, np.ndarray)}
+    if any(v.dtype.hasobject for v in arrays.values()):
+        raise TypeError("Solver state arrays must not contain Python objects")
+    values = {k: v for k, v in state.items() if k not in arrays}
+    np.savez(
+        folder / "solver_state.npz",
+        *arrays.values(),
+        keys=list(arrays),
+        values=json.dumps(values),
+    )
+
+
+def read_solver_state(folder):
+    with np.load(folder / "solver_state.npz") as data:
+        state = json.loads(data["values"].item())
+        state.update({k: data[f"arr_{i}"] for i, k in enumerate(data["keys"].tolist())})
+        return state
 
 
 def save_inputs(
@@ -97,6 +131,7 @@ def save_inputs(
     input_id=None,
     costs=None,
     files=None,
+    solver_state=None,
 ):
     frames = list(cfg.frames)
     if len(observations) != len(frames) - 1 or len(refs) != len(observations):
@@ -123,6 +158,7 @@ def save_inputs(
         if costs is None:
             costs = []
         first = advance(case, initial, times, frames[0], frames[1], "shared", costs)
+        solver_state = checkpoint.state(case)
     else:
         check(case, first, initial.shape)
     np.save(folder / f"background_{frames[1]}.npy", first)
@@ -161,6 +197,9 @@ def save_inputs(
         units=dict(spec.units),
         parameters=dict(spec.parameters),
     )
+    if solver_state is not None:
+        save_solver_state(folder, solver_state)
+        meta["solver_state"] = True
     reference.parent.mkdir(parents=True, exist_ok=True)
     with reference.open("xb") as f:
         np.savez(f, input_id=meta["input_id"], fields=np.asarray(refs))

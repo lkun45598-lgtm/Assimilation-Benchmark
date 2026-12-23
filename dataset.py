@@ -54,6 +54,9 @@ def select(root, split, sample=None):
             raise ValueError(f"Invalid task for {key}")
         if row["task"] == "replay" and row["forecast_origin"]:
             raise ValueError("A replay has no forecast_origin")
+        frame, source = row.get("frame"), row.get("background_run")
+        if row["task"] == "cycle" and (frame or source):
+            raise ValueError("Only replay samples can set frame or background_run")
         if row["split"] != split or (sample is not None and key != str(sample)):
             continue
         info = dict(
@@ -70,6 +73,8 @@ def select(root, split, sample=None):
                 input_id=row["input_id"],
                 reference=str(root / row["reference"]) if row["reference"] else None,
                 task=row["task"],
+                frame=int(frame) if frame else None,
+                background_run=str(root / source) if source else None,
                 forecast_origin=int(row["forecast_origin"])
                 if row["forecast_origin"]
                 else None,

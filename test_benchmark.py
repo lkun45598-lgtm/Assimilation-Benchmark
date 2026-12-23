@@ -11,10 +11,11 @@ import numpy as np
 from omegaconf import OmegaConf
 
 from contracts import Observation, Spec
-from inputs import save_sequence
+from inputs import read_solver_state, save_sequence, save_solver_state
 from methods import DapperUpdate
-from report import collect, summary
-from run import resume, run
+from report import collect, summary, write_rows
+from run import resume, run, run_suite
+from suite_report import read_suites
 
 
 def batch(t, value):
@@ -155,13 +156,28 @@ class TestBenchmark(unittest.TestCase):
     def test_isolated_solver_across_methods_and_free_branch(self):
         case = {"_target_": "test_benchmark.ClockSolver", "second": 2}
         methods = {name: {"_target_": "methods.NoDA"} for name in ("a", "b")}
-        for key, order in [("ab", methods), ("ba", dict(reversed(methods.items())))]:
-            folder = self.trial(key, case=case, method=order)
+        prepared = self.trial("shared", case=case, action="prepare")
+        direct = self.trial("ab", case=case, method=methods)
+        reused = self.trial(
+            "ba", inputs=str(prepared), method=dict(reversed(methods.items()))
+        )
+        for folder in (direct, reused):
             for name in methods:
                 root = folder / name
-                first = np.load(root / "analysis_1.npy")
-                for file in ("analysis_3.npy", "free_3.npy"):
-                    np.testing.assert_array_equal(np.load(root / file), first + 3)
+                initial = np.load(prepared / "initial.npy")
+                for frame, total in ((1, 1), (2, 3), (3, 6)):
+                    np.testing.assert_array_equal(
+                        np.load(root / f"analysis_{frame}.npy"), initial + total
+                    )
+                np.testing.assert_array_equal(np.load(root / "free_3.npy"), initial + 6)
+
+    def test_public_solver_state(self):
+        state = {"clock": 2, "rng": {"seed": 7}, "history": np.arange(3)}
+        save_solver_state(self.root, state)
+        loaded = read_solver_state(self.root)
+        np.testing.assert_equal(loaded, state)
+        loaded["history"][0] = -1
+        np.testing.assert_equal(read_solver_state(self.root), state)
 
     def test_import_sequence_and_move_solver_files(self):
         source = self.root / "prepared"
@@ -301,6 +317,49 @@ class TestBenchmark(unittest.TestCase):
         )
         self.assertEqual(len(collect([replay, second])), 8)
 
+    def test_suite_replay_uses_indexed_background_and_checks_source(self):
+        source = self.trial("source")
+        cfg = OmegaConf.load(source / "config.yaml")
+        cfg.update(suite=str(self.root), split="test", sample=None)
+        OmegaConf.save({"name": "scalar", "version": "1"}, self.root / "dataset.yaml")
+        item = dict(
+            sample_id="late",
+            trajectory_id="s",
+            split="test",
+            scenario="x",
+            task="replay",
+            forecast_origin="",
+            input_id=cfg.input_id,
+            inputs="source",
+            reference="source.reference.npz",
+            frame=2,
+            background_run="source/no_da",
+        )
+
+        def suite(name):
+            out = self.root / name
+            out.mkdir()
+            write_rows(self.root / "samples.csv", [item])
+            run_suite(cfg, out, [])
+            return out
+
+        with patch.object(Scalar, "forecast", side_effect=AssertionError("forecast")):
+            a = suite("indexed")
+            _, rows = read_suites([a])
+            self.assertEqual({r["frame"] for r in rows}, {"2"})
+            np.testing.assert_array_equal(
+                np.load(a / "late/enkf/background_2.npy"),
+                np.load(source / "no_da/background_2.npy"),
+            )
+            item["background_run"] = "source/enkf"
+            b = suite("different")
+            with self.assertRaisesRegex(ValueError, "background"):
+                read_suites([a, b])
+            item.update(frame="", background_run="")
+            cfg.update(sample="late", frame=2, background_run=str(source / "no_da"))
+            c = suite("selected")
+            self.assertEqual(len(read_suites([a, c])[1]), 8)
+
     def test_nonlinear_propagation_and_matching_controls(self):
         methods = {
             "no_da": {"_target_": "methods.NoDA"},
@@ -366,6 +425,25 @@ class TestBenchmark(unittest.TestCase):
         failure = json.loads((root / "enkf/failure.json").read_text())
         self.assertEqual((failure["frame"], failure["stage"]), (1, "update"))
         self.assertEqual({r["method"] for r in collect([root])}, {"no_da"})
+
+    def test_failure_does_not_skip_later_method_or_swallow_interrupt(self):
+        methods = {
+            "bad": {"_target_": "methods.DapperLETKF", "cutoff": 0},
+            "next": {"_target_": "methods.NoDA"},
+        }
+        with self.assertRaisesRegex(RuntimeError, "bad"):
+            self.trial("failed_first", method=methods)
+        root = self.root / "failed_first"
+        self.assertEqual({r["method"] for r in collect([root])}, {"next"})
+        self.assertEqual(
+            json.loads((root / "bad/failure.json").read_text())["stage"], "initialize"
+        )
+        with (
+            patch("methods.NoDA.update", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.trial("cancel")
+        self.assertFalse((self.root / "cancel/enkf").exists())
 
     def test_etkf_scalar_posterior(self):
         model = DapperUpdate("Sqrt")

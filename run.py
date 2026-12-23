@@ -22,6 +22,7 @@ from inputs import (
     prepared_case,
     read_inputs,
     read_reference,
+    read_solver_state,
     reference_path,
     timed_batch,
 )
@@ -169,6 +170,7 @@ def run(cfg, output, overrides=(), *, resuming=False):
         OmegaConf.to_container(cfg),
     )
     costs = []
+    solver_state = None
     if cfg.action not in ("run", "prepare") or cfg.task not in ("cycle", "replay"):
         raise ValueError("Use action=prepare or run, task=cycle or replay")
     if cfg.inputs:
@@ -191,6 +193,8 @@ def run(cfg, output, overrides=(), *, resuming=False):
         check(case, first, (meta.members, *case.spec.shape))
         cfg.input_id = meta.input_id
         cfg.dataset = meta.get("dataset")
+        if meta.get("solver_state"):
+            solver_state = read_solver_state(folder)
     else:
         if cfg.task == "replay":
             raise ValueError("Replay requires prepared inputs")
@@ -202,6 +206,7 @@ def run(cfg, output, overrides=(), *, resuming=False):
             (output / "timing.json").write_text(json.dumps(costs, indent=2))
             print(f"Prepared {folder}, reference {ref}")
             return
+        solver_state = checkpoint.state(case)
 
     cfg.inputs = str(folder.resolve())
     cfg.reference = str(
@@ -230,6 +235,7 @@ def run(cfg, output, overrides=(), *, resuming=False):
         save_config(cfg, output)
     refs = read_reference(cfg.reference, cfg.input_id) if cfg.score else None
     rows = []
+    failures = []
     for name in cfg.method:
         dest = output / name
         dest.mkdir(exist_ok=resuming)
@@ -241,16 +247,16 @@ def run(cfg, output, overrides=(), *, resuming=False):
                 with (dest / "metrics.csv").open(encoding="utf-8") as f:
                     rows.extend(csv.DictReader(f))
             continue
-        if (
-            resuming
-            and not (dest / "checkpoint.pkl").exists()
-            and any(dest.glob("analysis_*.npy"))
-        ):
-            raise ValueError(f"Missing checkpoint for existing analyses in {dest}")
         progress = dict(stage="initialize", frame=None)
         current = []
         try:
             case = instantiate(cfg.case)
+            if not (resuming and (dest / "checkpoint.pkl").exists()):
+                if resuming and any(dest.glob("analysis_*.npy")):
+                    raise ValueError(
+                        f"Missing checkpoint for existing analyses in {dest}"
+                    )
+                checkpoint.restore(case, deepcopy(solver_state))
             run_method(cfg, name, case, times, batches, first, dest, current, progress)
             if refs is not None:
                 progress.update(stage="score", frame=None)
@@ -262,13 +268,17 @@ def run(cfg, output, overrides=(), *, resuming=False):
             failure.write_text(
                 json.dumps(dict(**progress, error=str(exc) or type(exc).__name__), indent=2)
             )
-            raise
+            if isinstance(exc, KeyboardInterrupt) or len(cfg.method) == 1:
+                raise
+            failures.append(f"{name}: {exc}")
         finally:
             costs.extend(current)
             tmp = timing.with_suffix(".tmp")
             tmp.write_text(json.dumps(current, indent=2))
             tmp.replace(timing)
             (output / "timing.json").write_text(json.dumps(costs, indent=2))
+    if failures:
+        raise RuntimeError("Failed methods: " + "; ".join(failures))
     print(
         f"Saved {len(rows)} metric rows in {output}"
         if cfg.score
@@ -289,13 +299,18 @@ def run_suite(cfg, output, overrides):
         "reference",
         "action",
         "task",
-        "frame",
         "forecast_origin",
-        "background_run",
     }
     if fixed.intersection(overrides):
         raise ValueError("The sample index sets inputs, references and task schedule")
     samples = select(Path(cfg.suite), cfg.split, cfg.sample)
+    if cfg.frame is not None or cfg.background_run:
+        if cfg.sample is None or samples[0]["task"] != "replay":
+            raise ValueError("Select one replay sample to set frame or background_run")
+        item = samples[0]
+        if item["frame"] is not None or item["background_run"]:
+            raise ValueError("The sample index already sets the replay schedule")
+        item.update(frame=cfg.frame, background_run=cfg.background_run)
     # Save the entire denominator before running a solver, including unstarted jobs.
     OmegaConf.save(
         OmegaConf.load(Path(cfg.suite) / "dataset.yaml"), output / "dataset.yaml"
@@ -308,6 +323,8 @@ def run_suite(cfg, output, overrides):
                 input_id=item["input_id"],
                 task=item["task"],
                 forecast_origin=item["forecast_origin"],
+                frame=item["frame"],
+                background_run=item["background_run"],
                 method=name,
             )
             for item in samples

@@ -104,6 +104,7 @@ Preparation reads the HDF5 archives once and integrates the initial ensemble to 
 | `clock.npy` | Output times through the final frame, including intermediate targets used by the solver |
 | `obs_1.npz`, `obs_2.npz`, … | One batch per update in frame order, with time, values, sigma, positions and channel names |
 | `background_30.npy` | Shared first forecast, named for the first observation frame |
+| `solver_state.npz` (optional) | Solver history at that first forecast, for cases that implement the restart hooks |
 
 Keep the sibling **`inputs/rbc01.reference.npz`** with the evaluator. The default local workflow reads it to score results. For a participant without the reference, distribute only the prepared directory and use `score=false`. Transfer the resulting run directory back for evaluation. The evaluator can supply relocated inputs and the matching reference.
 
@@ -148,7 +149,7 @@ An indexed release groups prepared inputs. A single prepared directory still wor
 
 - `dataset.yaml` gives `name` and `version`. Include the source, license, case version, split rules and scoring protocol with any release.
 - `samples.csv` maps each sample to one prepared input and one task. Use the exact `input_id` in that input's `experiment.yaml`. Keep it unchanged when moving the package.
-- Each input's `frames` and `clock.npy` define the scheduled observations and scoring times. For `cycle`, `forecast_origin` is an index into `frames` or blank to disable T3. For `replay`, leave it blank to use the first prepared background. Use standalone replay for later backgrounds.
+- Each input's `frames` and `clock.npy` define the scheduled observations and scoring times. For `cycle`, `forecast_origin` is an index into `frames` or blank to disable T3. Leave it blank for `replay`. Replay defaults to the first prepared background. Optional [replay columns](#fixed-background-replay-t1) select later frames.
 
 ```csv
 sample_id,split,trajectory_id,scenario,task,forecast_origin,input_id,inputs,reference
@@ -231,6 +232,24 @@ python run.py task=replay inputs=inputs/rbc01 frame=60 \
 
 Replay reads a single shared background and applies one fresh update per method. It needs neither the original archives nor Dedalus. A later frame requires the **method directory** of a cycling run on the same input. Methods are initialized with `analysis_seed`. Prior method history, including earlier random draws, is not restored.
 
+For a suite, add optional `frame` and `background_run` columns to `samples.csv`. Use a scheduled **frame ID** such as 60. The path is relative to the dataset root and points to the method directory containing `background_60.npy`. Keep the parent run's `config.yaml` alongside it. Leave both columns blank for cycle rows and default first-frame replays.
+
+```csv
+sample_id,split,trajectory_id,scenario,task,forecast_origin,input_id,inputs,reference,frame,background_run
+full_replay,test,rbc01,full,replay,,rbc01-v1,full,full.reference.npz,,
+full60,test,rbc01,full,replay,,rbc01-v1,full,full.reference.npz,60,cycles/full/no_da
+temp90,test,rbc01,temp,replay,,rbc01-temp-v1,temp,temp.reference.npz,90,cycles/temp/no_da
+```
+
+Replace the example IDs with the prepared input IDs. Run the split with `python run.py suite=data/my_release split=test method=etkf`. Suite reports check that each replay sample uses the same frame and cycling background across runs.
+
+For a single replay row with both columns unset, you can supply the schedule on the command line instead. Here the path is relative to the working directory.
+
+```bash
+python run.py suite=data/my_release sample=full_replay frame=60 \
+  background_run=runs/base/no_da method=etkf output=runs/selected60
+```
+
 ### Temperature-only observations
 
 ```bash
@@ -278,7 +297,7 @@ The RBC adapter projects the velocity increments onto divergence-free Fourier mo
 | `metrics.csv`, `timing.json` | Combined records for this invocation |
 | `<method>/failure.json` | Stage, frame when available, and error if a method failed |
 
-Each method saves its own results before the next method starts. A failure stops that sample with a nonzero command exit status. The report excludes failed and incomplete methods and lists them on stderr. Use `--rescore` for results that were produced with `score=false`.
+If a method raises an exception, the runner records `failure.json` and continues with the remaining methods on the same sample. The command exits nonzero after all scheduled work if any method failed. Shared input errors still stop the affected sample. Ctrl+C interrupts immediately. Reports exclude failed and incomplete methods. Use `--rescore` for results produced with `score=false`.
 
 RMSE measures ensemble-mean error against the projected reference. Spread is the spatial RMS of sample standard deviations. RBC scores the empirical distribution with DAPPER CRPS. The `crps_estimator` column distinguishes `empirical` from the finite-ensemble corrected `fair` estimator. Relative CRPS gains require the same estimator and number of scored members. Stages with a single member leave spread and CRPS empty, including forecasts of a sample mean. Empty groups have a count of zero and blank scores.
 
@@ -385,7 +404,9 @@ def load_state_dict(self, state):
     self.rng.bit_generator.state = state["rng"]
 ```
 
-The runner also records the Python and NumPy global RNG states. Plugins manage their own library and device generators. Exact continuation requires a deterministic execution environment and all relevant state. Use independent random generators for stochastic solvers so analysis draws cannot change free forecasts.
+After the shared first forecast, each method's case receives an independent copy of the solver state. Prepared inputs store this snapshot in `solver_state.npz` without pickle. Use string keys with JSON values or top-level NumPy arrays without object dtype. Include only public solver history, never reference fields or future observations. Regenerate older prepared inputs if the solver needs history that was never saved. Stateless cases require no changes.
+
+On resume, the most recent committed checkpoint takes precedence over the initial snapshot. Checkpoints also record the Python and NumPy global RNG states. Plugins manage their own library and device generators. Exact continuation requires a deterministic execution environment and all relevant state. Use independent random generators for stochastic solvers so analysis draws cannot change free forecasts.
 
 ## Add a physical system
 
@@ -411,7 +432,7 @@ save_sequence(
 )
 ```
 
-The first update uses the supplied background without an extra integration. The writer builds a clock from observation times, using `dt` only for the first interval. Later intervals may vary. Packaged file paths are relative to the inputs and resolved again after relocation. The reference archive remains outside the public folder. Cases should start at the first update with all necessary physical state available in the background, clock and public parameters.
+The first update uses the supplied background without an extra integration. For a stateful external solver, also pass `solver_state=solver.state_dict()` from the instant that background was produced. The writer builds a clock from observation times, using `dt` only for the first interval. Later intervals may vary. Packaged file paths are relative to the inputs and resolved again after relocation. The reference archive remains outside the public folder.
 
 For example, [cases/rbc/case.py](cases/rbc/case.py) owns data loading, the observation operator, state validation and scoring. It runs [solver.py](cases/rbc/solver.py) in the Dedalus environment. The [case tests](cases/rbc/test_rbc.py) live alongside the implementation. [test_benchmark.py](test_benchmark.py) uses a scalar example to exercise the shared runner independently of RBC.
 
